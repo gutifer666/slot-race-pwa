@@ -1,0 +1,235 @@
+import { describe, expect, it } from 'vitest';
+import { RaceEngine } from './race-engine';
+
+describe('RaceEngine', () => {
+  it('recorre las transiciones de estado válidas e ignora pasos fuera de RUNNING', () => {
+    const engine = new RaceEngine({ mode: 'RACE', targetLaps: 3 });
+
+    expect(engine.getStatus()).toBe('IDLE');
+    expect(engine.registerPass({ lane: 1, timestampMs: 1000 }).accepted).toBe(false);
+    expect(engine.pause(1000)).toBe(false);
+    expect(engine.resume(1000)).toBe(false);
+
+    // IDLE -> COUNTDOWN
+    expect(engine.startCountdown()).toBe(true);
+    expect(engine.getStatus()).toBe('COUNTDOWN');
+    const duringCountdown = engine.registerPass({ lane: 1, timestampMs: 2000 });
+    expect(duringCountdown.accepted).toBe(false);
+    expect(duringCountdown.reason).toBe('NOT_RUNNING');
+
+    // COUNTDOWN -> RUNNING
+    expect(engine.startRace(5000)).toBe(true);
+    expect(engine.getStatus()).toBe('RUNNING');
+    expect(engine.startCountdown()).toBe(false);
+
+    // RUNNING -> PAUSED -> RUNNING
+    expect(engine.pause(7000)).toBe(true);
+    expect(engine.getStatus()).toBe('PAUSED');
+    expect(engine.registerPass({ lane: 1, timestampMs: 8000 }).reason).toBe('NOT_RUNNING');
+
+    expect(engine.resume(10000)).toBe(true);
+    expect(engine.getStatus()).toBe('RUNNING');
+
+    // Reset devuelve a IDLE
+    const snap = engine.reset();
+    expect(snap.status).toBe('IDLE');
+    expect(snap.lanes[1].laps).toBe(0);
+    expect(snap.lanes[2].laps).toBe(0);
+  });
+
+  it('respeta el periodo de gracia tras GO y calcula correctamente las vueltas en modo RACE', () => {
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 5,
+      startGraceMs: 400,
+    });
+
+    engine.startCountdown();
+    engine.startRace(10000);
+
+    // Paso accidental justo tras GO (250 ms < 400 ms)
+    const tooEarly = engine.registerPass({ lane: 1, timestampMs: 10250 });
+    expect(tooEarly.accepted).toBe(false);
+    expect(tooEarly.reason).toBe('START_GRACE');
+    expect(tooEarly.snapshot.lanes[1].laps).toBe(0);
+
+    // Vuelta 1 válida (3800 ms desde GO)
+    const lap1 = engine.registerPass({ lane: 1, timestampMs: 13800 });
+    expect(lap1.accepted).toBe(true);
+    expect(lap1.lapNumber).toBe(1);
+    expect(lap1.lapTimeMs).toBe(3800);
+    expect(lap1.isPersonalBest).toBe(true);
+    expect(lap1.isSessionFastestLap).toBe(true);
+    expect(lap1.isImprovedSessionRecord).toBe(false);
+
+    // Vuelta 2 válida (3400 ms usando delta puro entre marcas del sensor)
+    const lap2 = engine.registerPass({ lane: 1, timestampMs: 17200 });
+    expect(lap2.accepted).toBe(true);
+    expect(lap2.lapNumber).toBe(2);
+    expect(lap2.lapTimeMs).toBe(3400);
+    expect(lap2.isPersonalBest).toBe(true);
+    expect(lap2.isSessionFastestLap).toBe(true);
+    expect(lap2.isImprovedSessionRecord).toBe(true);
+    expect(lap2.snapshot.lanes[1].totalTimeMs).toBe(7200);
+    expect(lap2.snapshot.lanes[1].bestLapMs).toBe(3400);
+  });
+
+  it('funciona en modo PRACTICE con salida lanzada y sin límite de vueltas', () => {
+    const engine = new RaceEngine({
+      mode: 'PRACTICE',
+      targetLaps: 2, // ignorado en PRACTICE
+    });
+
+    expect(engine.startRace(1000)).toBe(true);
+
+    // Primer paso en carril 1 inicia la vuelta lanzada
+    const startPass = engine.registerPass({ lane: 1, timestampMs: 6000 });
+    expect(startPass.accepted).toBe(true);
+    expect(startPass.isFlyingStart).toBe(true);
+    expect(startPass.lapNumber).toBe(0);
+    expect(startPass.lapTimeMs).toBeNull();
+    expect(startPass.snapshot.lanes[1].hasStartedFlyingLap).toBe(true);
+
+    // Completar 5 vueltas sin que termine la sesión
+    let t = 6000;
+    for (let i = 1; i <= 5; i += 1) {
+      t += 3200;
+      const res = engine.registerPass({ lane: 1, timestampMs: t });
+      expect(res.accepted).toBe(true);
+      expect(res.lapNumber).toBe(i);
+      expect(res.lapTimeMs).toBe(3200);
+      expect(res.isRaceFinished).toBe(false);
+      expect(res.isFinalLap).toBe(false);
+    }
+
+    expect(engine.getStatus()).toBe('RUNNING');
+  });
+
+  it('calcula mejor vuelta personal, vuelta rápida absoluta y velocidad media a escala 1:43', () => {
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 10,
+      trackLengthMeters: 5.36,
+      scaleFactor: 43,
+    });
+
+    engine.startRace(0);
+
+    // Carril 1: 4.000 s
+    engine.registerPass({ lane: 1, timestampMs: 4000 });
+    // Carril 2: 3.600 s -> nueva vuelta rápida absoluta
+    const l2Lap1 = engine.registerPass({ lane: 2, timestampMs: 3600 });
+
+    expect(l2Lap1.isSessionFastestLap).toBe(true);
+    expect(l2Lap1.isImprovedSessionRecord).toBe(true);
+    expect(l2Lap1.snapshot.sessionFastestLapMs).toBe(3600);
+    expect(l2Lap1.snapshot.sessionFastestLane).toBe(2);
+    expect(l2Lap1.snapshot.lanes[2].isSessionFastestLap).toBe(true);
+    expect(l2Lap1.snapshot.lanes[1].isSessionFastestLap).toBe(false);
+
+    // Velocidad a escala 1:43 para 5.36 m en 3.6 s: (5.36 / 3.6) * 3.6 * 43 = 230.48 km/h
+    expect(l2Lap1.snapshot.lanes[2].avgScaleSpeedKmh).toBeCloseTo(230.48, 2);
+
+    // Carril 1 mejora con 3.200 s -> roba la vuelta rápida absoluta
+    const l1Lap2 = engine.registerPass({ lane: 1, timestampMs: 7200 });
+    expect(l1Lap2.isPersonalBest).toBe(true);
+    expect(l1Lap2.isSessionFastestLap).toBe(true);
+    expect(l1Lap2.isImprovedSessionRecord).toBe(true);
+    expect(l1Lap2.snapshot.lanes[1].isSessionFastestLap).toBe(true);
+    expect(l1Lap2.snapshot.lanes[2].isSessionFastestLap).toBe(false);
+    expect(l1Lap2.snapshot.sessionFastestLapMs).toBe(3200);
+  });
+
+  it('calcula posiciones y diferencias en segundos (misma vuelta) y en vueltas (doblado)', () => {
+    const engine = new RaceEngine({ mode: 'RACE', targetLaps: 10 });
+    engine.startRace(0);
+
+    // Ambos en vuelta 1: Carril 2 pasa en 3500 ms, Carril 1 en 3920 ms (+420 ms)
+    engine.registerPass({ lane: 2, timestampMs: 3500 });
+    const snapSameLap = engine.registerPass({ lane: 1, timestampMs: 3920 }).snapshot;
+
+    expect(snapSameLap.standings).toEqual([2, 1]);
+    expect(snapSameLap.lanes[2].position).toBe(1);
+    expect(snapSameLap.lanes[2].gapToLeaderMs).toBe(0);
+    expect(snapSameLap.lanes[2].lapsBehind).toBe(0);
+
+    expect(snapSameLap.lanes[1].position).toBe(2);
+    expect(snapSameLap.lanes[1].gapToLeaderMs).toBe(420);
+    expect(snapSameLap.lanes[1].lapsBehind).toBe(0);
+
+    // Carril 2 completa vueltas 2 y 3 (dobla al Carril 1 por 2 vueltas)
+    engine.registerPass({ lane: 2, timestampMs: 7000 });
+    const snapLapped = engine.registerPass({ lane: 2, timestampMs: 10400 }).snapshot;
+
+    expect(snapLapped.standings).toEqual([2, 1]);
+    expect(snapLapped.lanes[2].laps).toBe(3);
+    expect(snapLapped.lanes[1].laps).toBe(1);
+    expect(snapLapped.lanes[1].lapsBehind).toBe(2);
+    expect(snapLapped.lanes[1].gapToLeaderMs).toBeNull();
+  });
+
+  it('descuenta la duración de Bandera Roja (PAUSED) sin distorsionar tiempos de vuelta ni total', () => {
+    const engine = new RaceEngine({ mode: 'RACE', targetLaps: 5 });
+    engine.startRace(1000);
+
+    // Vuelta 1 normal de 3500 ms (t = 4500)
+    expect(engine.registerPass({ lane: 1, timestampMs: 4500 }).lapTimeMs).toBe(3500);
+
+    // A mitad de vuelta 2 (t = 6000) sale Bandera Roja durante 20 segundos (hasta t = 26000)
+    expect(engine.pause(6000)).toBe(true);
+    expect(engine.registerPass({ lane: 1, timestampMs: 15000 }).accepted).toBe(false);
+    expect(engine.resume(26000)).toBe(true);
+
+    // El coche completa la vuelta 2 en t = 28200 -> tiempo real bajo bandera verde:
+    // (28200 - 4500) - 20000 = 3700 ms
+    const lap2 = engine.registerPass({ lane: 1, timestampMs: 28200 });
+    expect(lap2.accepted).toBe(true);
+    expect(lap2.lapTimeMs).toBe(3700);
+    expect(lap2.snapshot.lanes[1].totalTimeMs).toBe(7200);
+    expect(lap2.snapshot.totalPausedMs).toBe(20000);
+  });
+
+  it('detecta última vuelta, declara ganador inmediato al alcanzar targetLaps e ignora pasos posteriores', () => {
+    const engine = new RaceEngine({ mode: 'RACE', targetLaps: 3 });
+    engine.startRace(0);
+
+    const lap1 = engine.registerPass({ lane: 1, timestampMs: 3500 });
+    expect(lap1.isFinalLap).toBe(false);
+    expect(lap1.isRaceFinished).toBe(false);
+
+    // Al completar vuelta 2 de 3 -> entra en la última vuelta
+    const lap2 = engine.registerPass({ lane: 1, timestampMs: 6900 });
+    expect(lap2.isFinalLap).toBe(true);
+    expect(lap2.isRaceFinished).toBe(false);
+    expect(engine.getStatus()).toBe('RUNNING');
+
+    // Al completar vuelta 3 de 3 -> FINISHED con Carril 1 ganador
+    const lap3 = engine.registerPass({ lane: 1, timestampMs: 10200 });
+    expect(lap3.isFinalLap).toBe(false);
+    expect(lap3.isRaceFinished).toBe(true);
+    expect(lap3.winnerLane).toBe(1);
+    expect(lap3.snapshot.status).toBe('FINISHED');
+    expect(lap3.snapshot.winnerLane).toBe(1);
+
+    // Pasos posteriores en cualquier carril quedan ignorados
+    const afterFinish = engine.registerPass({ lane: 2, timestampMs: 10500 });
+    expect(afterFinish.accepted).toBe(false);
+    expect(afterFinish.reason).toBe('NOT_RUNNING');
+    expect(afterFinish.snapshot.lanes[2].laps).toBe(0);
+  });
+
+  it('rechaza marcas temporales no monotónicas respecto al último paso del carril', () => {
+    const engine = new RaceEngine({ mode: 'RACE', targetLaps: 5 });
+    engine.startRace(1000);
+
+    expect(engine.registerPass({ lane: 1, timestampMs: 5000 }).accepted).toBe(true);
+
+    const duplicateTs = engine.registerPass({ lane: 1, timestampMs: 5000 });
+    expect(duplicateTs.accepted).toBe(false);
+    expect(duplicateTs.reason).toBe('NON_MONOTONIC');
+
+    const olderTs = engine.registerPass({ lane: 1, timestampMs: 4200 });
+    expect(olderTs.accepted).toBe(false);
+    expect(olderTs.reason).toBe('NON_MONOTONIC');
+  });
+});

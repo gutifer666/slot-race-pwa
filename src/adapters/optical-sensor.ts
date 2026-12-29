@@ -136,6 +136,22 @@ export class OpticalSensor implements SensorPort {
     }
   }
 
+  public getRois(): LaneRois {
+    return this.cloneRois(this.rois);
+  }
+
+  public getFilterConfig(): { threshold: number; cooldownMs: number; hysteresisRatio: number } {
+    return this.lapFilter.getConfig();
+  }
+
+  public updateFilterConfig(partial: { threshold?: number; cooldownMs?: number }): void {
+    this.lapFilter.updateConfig(partial);
+  }
+
+  public resetLapFilter(): void {
+    this.lapFilter.reset();
+  }
+
   public onPass(listener: (event: LanePassEvent) => void): Unsubscribe {
     this.passListeners.add(listener);
     return () => {

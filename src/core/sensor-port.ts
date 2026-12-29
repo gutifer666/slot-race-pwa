@@ -33,6 +33,16 @@ export interface SensorMetrics {
   readonly isCalibrated: boolean;
 }
 
+export type SensorConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+
+export type SensorCalibrationPhase = 'idle' | 'countdown' | 'capturing' | 'done';
+
+export interface SensorRuntimeConfig {
+  readonly threshold: number;
+  readonly cooldownMs: number;
+  readonly autoAdapt: boolean;
+}
+
 export type Unsubscribe = () => void;
 
 /**
@@ -48,4 +58,6 @@ export interface SensorPort {
   onSignal(listener: (reading: LaneSignalReading) => void): Unsubscribe;
   onMetrics(listener: (metrics: SensorMetrics) => void): Unsubscribe;
   calibrate?(): Promise<void>;
+  getConnectionState?(): SensorConnectionState;
+  onConnectionState?(listener: (state: SensorConnectionState) => void): Unsubscribe;
 }

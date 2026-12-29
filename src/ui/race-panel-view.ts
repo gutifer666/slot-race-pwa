@@ -1,0 +1,1733 @@
+import QRCode from 'qrcode';
+import { OpticalSensor } from '../adapters/optical-sensor';
+import { WebRtcPanelHost } from '../adapters/webrtc-panel-host';
+import { RaceAudio } from '../audio/race-audio';
+import { LapFilter } from '../core/lap-filter';
+import type { CalibrationStateMessage } from '../core/protocol';
+import {
+  DEFAULT_TARGET_LAPS,
+  DEFAULT_TRACK_LENGTH_METERS,
+  RaceEngine,
+  type LaneRaceSnapshot,
+  type RaceSnapshot,
+  type SessionMode,
+} from '../core/race-engine';
+import {
+  LANE_IDS,
+  type LaneId,
+  type LanePassEvent,
+  type LaneSignalReading,
+  type SensorConnectionState,
+  type SensorMetrics,
+  type SensorPort,
+  type SensorRuntimeConfig,
+  type Unsubscribe,
+} from '../core/sensor-port';
+import { RoiOverlay } from './roi-overlay';
+import {
+  DEFAULT_SENSOR_COOLDOWN_MS,
+  DEFAULT_SENSOR_THRESHOLD,
+  loadSensorConfig,
+  saveSensorConfig,
+  type PersistedSensorConfig,
+} from './sensor-view';
+
+export interface RacePanelViewOptions {
+  container: HTMLElement;
+  sourceMode: 'remote' | 'local';
+  onBack: () => void;
+}
+
+interface PersistedPanelConfig {
+  sessionMode: SessionMode;
+  targetLaps: number;
+  trackLengthMeters: number;
+  laneNames: Record<LaneId, string>;
+  soundEnabled: boolean;
+  voiceEnabled: boolean;
+  roomCode?: string;
+}
+
+const PANEL_STORAGE_KEY = 'slot-race-pwa:panel-config:v1';
+const LAP_PRESETS = [5, 10, 15, 30] as const;
+const F1_LIGHT_COUNT = 5;
+const F1_LIGHT_STEP_MS = 1000;
+
+const DEFAULT_PANEL_CONFIG: PersistedPanelConfig = {
+  sessionMode: 'RACE',
+  targetLaps: DEFAULT_TARGET_LAPS,
+  trackLengthMeters: DEFAULT_TRACK_LENGTH_METERS,
+  laneNames: {
+    1: 'Carril 1',
+    2: 'Carril 2',
+  },
+  soundEnabled: true,
+  voiceEnabled: true,
+};
+
+function loadPanelConfig(): PersistedPanelConfig {
+  try {
+    const raw = window.localStorage.getItem(PANEL_STORAGE_KEY);
+    if (!raw) {
+      return structuredClone(DEFAULT_PANEL_CONFIG);
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedPanelConfig>;
+    return {
+      sessionMode: parsed.sessionMode === 'PRACTICE' ? 'PRACTICE' : 'RACE',
+      targetLaps:
+        typeof parsed.targetLaps === 'number' && Number.isFinite(parsed.targetLaps)
+          ? Math.max(1, Math.min(999, Math.round(parsed.targetLaps)))
+          : DEFAULT_PANEL_CONFIG.targetLaps,
+      trackLengthMeters:
+        typeof parsed.trackLengthMeters === 'number' && Number.isFinite(parsed.trackLengthMeters)
+          ? Math.max(0, Math.min(500, parsed.trackLengthMeters))
+          : DEFAULT_PANEL_CONFIG.trackLengthMeters,
+      laneNames: {
+        1:
+          typeof parsed.laneNames?.[1] === 'string' && parsed.laneNames[1].trim()
+            ? parsed.laneNames[1].trim().slice(0, 28)
+            : DEFAULT_PANEL_CONFIG.laneNames[1],
+        2:
+          typeof parsed.laneNames?.[2] === 'string' && parsed.laneNames[2].trim()
+            ? parsed.laneNames[2].trim().slice(0, 28)
+            : DEFAULT_PANEL_CONFIG.laneNames[2],
+      },
+      soundEnabled:
+        typeof parsed.soundEnabled === 'boolean'
+          ? parsed.soundEnabled
+          : DEFAULT_PANEL_CONFIG.soundEnabled,
+      voiceEnabled:
+        typeof parsed.voiceEnabled === 'boolean'
+          ? parsed.voiceEnabled
+          : DEFAULT_PANEL_CONFIG.voiceEnabled,
+      roomCode: typeof parsed.roomCode === 'string' ? parsed.roomCode : undefined,
+    };
+  } catch {
+    return structuredClone(DEFAULT_PANEL_CONFIG);
+  }
+}
+
+function savePanelConfig(config: PersistedPanelConfig): void {
+  try {
+    window.localStorage.setItem(PANEL_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // Ignorar en modo privado
+  }
+}
+
+function formatLapMs(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) {
+    return '--.-- s';
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+function formatTotalMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return '0:00.00';
+  }
+  const totalSeconds = ms / 1000;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds - minutes * 60;
+  const secStr = seconds.toFixed(2).padStart(5, '0');
+  return `${minutes}:${secStr}`;
+}
+
+function formatGap(lane: LaneRaceSnapshot, snapshot: RaceSnapshot): { text: string; isLeader: boolean } {
+  const hasAnyLap = snapshot.lanes[1].laps > 0 || snapshot.lanes[2].laps > 0;
+  if (!hasAnyLap) {
+    return { text: 'En parrilla', isLeader: false };
+  }
+  if (lane.position === 1) {
+    return { text: 'LÍDER', isLeader: true };
+  }
+  if (lane.lapsBehind > 0) {
+    const unit = lane.lapsBehind === 1 ? 'vta' : 'vtas';
+    return { text: `+${lane.lapsBehind} ${unit}`, isLeader: false };
+  }
+  if (lane.gapToLeaderMs !== null) {
+    return { text: `+${(lane.gapToLeaderMs / 1000).toFixed(2)} s`, isLeader: false };
+  }
+  return { text: '--', isLeader: false };
+}
+
+function attachSafariDialogLightDismiss(dialog: HTMLDialogElement): void {
+  if ('closedBy' in HTMLDialogElement.prototype) {
+    return;
+  }
+  const isOutside = (e: PointerEvent): boolean => {
+    const rect = dialog.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => {
+    pressedOutside = isOutside(e);
+  });
+  dialog.addEventListener('pointerup', (e) => {
+    if (pressedOutside && isOutside(e) && dialog.open) {
+      dialog.close();
+    }
+  });
+}
+
+function updateRangeProgressVar(input: HTMLInputElement): void {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  const value = Number(input.value);
+  const pct = max > min ? ((value - min) / (max - min)) * 100 : 0;
+  input.style.setProperty('--progress', `${pct.toFixed(1)}%`);
+}
+
+/**
+ * Vista principal del Panel de Carrera optimizada para iPad Air M4 en horizontal
+ * (y utilizable también en vertical o en Modo Local de 1 dispositivo).
+ */
+export class RacePanelView {
+  private readonly container: HTMLElement;
+  private readonly sourceMode: 'remote' | 'local';
+  private readonly onBack: () => void;
+
+  private panelConfig: PersistedPanelConfig;
+  private sensorConfig: SensorRuntimeConfig;
+  private localPersistedSensorConfig: PersistedSensorConfig | null = null;
+
+  private readonly engine: RaceEngine;
+  private readonly audio: RaceAudio;
+  private readonly sensorPort: SensorPort;
+  private readonly host: WebRtcPanelHost | null = null;
+  private readonly localSensor: OpticalSensor | null = null;
+  private readonly localLapFilter: LapFilter | null = null;
+  private localRoiOverlay: RoiOverlay | null = null;
+
+  // Referencias DOM principales
+  private readonly backBtn: HTMLButtonElement;
+  private readonly sensorStatusBadge: HTMLSpanElement;
+  private readonly pairOrCameraBtn: HTMLButtonElement;
+  private readonly calibrateBtn: HTMLButtonElement;
+  private readonly voiceToggleBtn: HTMLButtonElement;
+  private readonly settingsBtn: HTMLButtonElement;
+  private readonly modeRaceBtn: HTMLButtonElement;
+  private readonly modePracticeBtn: HTMLButtonElement;
+  private readonly lapPresetsContainer: HTMLDivElement;
+  private readonly errorBannerEl: HTMLDivElement;
+
+  // Semáforo F1
+  private readonly lightsBarEl: HTMLElement;
+  private readonly lightEls: HTMLSpanElement[];
+  private readonly raceStateBannerEl: HTMLSpanElement;
+
+  // Local camera drawer (solo en sourceMode === 'local')
+  private readonly localCameraDrawerEl: HTMLElement | null;
+  private readonly localVideoEl: HTMLVideoElement | null;
+  private readonly localRoiEl: HTMLDivElement | null;
+  private readonly localToggleCameraBtn: HTMLButtonElement | null;
+
+  // Podio
+  private readonly podiumSectionEl: HTMLElement;
+  private readonly podiumWinnerEl: HTMLElement;
+  private readonly podiumSummaryEl: HTMLElement;
+  private readonly podiumNewRaceBtn: HTMLButtonElement;
+
+  // Controles inferiores
+  private readonly startRaceBtn: HTMLButtonElement;
+  private readonly redFlagBtn: HTMLButtonElement;
+  private readonly resetRaceBtn: HTMLButtonElement;
+
+  // Modales <dialog>
+  private readonly pairingDialog: HTMLDialogElement | null;
+  private readonly pairingCodeEl: HTMLElement | null;
+  private readonly pairingQrCanvas: HTMLCanvasElement | null;
+  private readonly pairingUrlEl: HTMLElement | null;
+  private readonly pairingStatusEl: HTMLElement | null;
+  private readonly pairingCopyBtn: HTMLButtonElement | null;
+  private readonly pairingRegenBtn: HTMLButtonElement | null;
+
+  private readonly settingsDialog: HTMLDialogElement;
+  private readonly inputLane1Name: HTMLInputElement;
+  private readonly inputLane2Name: HTMLInputElement;
+  private readonly inputTargetLaps: HTMLInputElement;
+  private readonly inputTrackLength: HTMLInputElement;
+  private readonly toggleSound: HTMLInputElement;
+  private readonly toggleVoice: HTMLInputElement;
+  private readonly toggleAutoAdapt: HTMLInputElement;
+  private readonly sliderThreshold: HTMLInputElement;
+  private readonly outputThreshold: HTMLOutputElement;
+  private readonly sliderCooldown: HTMLInputElement;
+  private readonly outputCooldown: HTMLOutputElement;
+  private readonly sensorSyncNoteEl: HTMLParagraphElement;
+
+  private readonly laneUi: Record<
+    LaneId,
+    {
+      card: HTMLElement;
+      position: HTMLElement;
+      name: HTMLElement;
+      gap: HTMLElement;
+      laps: HTMLElement;
+      lapsTarget: HTMLElement;
+      lastLap: HTMLElement;
+      scaleSpeed: HTMLElement;
+      bestLap: HTMLElement;
+      bestLapCard: HTMLElement;
+      vrBadge: HTMLElement;
+      signalBar: HTMLElement;
+      signalThreshold: HTMLElement;
+      signalText: HTMLElement;
+      flashTimer: number | null;
+    }
+  >;
+
+  private connectionState: SensorConnectionState = 'disconnected';
+  private latestMetrics: SensorMetrics = {
+    fps: 0,
+    width: 0,
+    height: 0,
+    isCalibrated: false,
+  };
+  private isRemoteCalibrating = false;
+  private localCalibrationRunning = false;
+  private localCalibTimerId: number | null = null;
+  private countdownTimerIds: number[] = [];
+  private lightsOutBannerTimerId: number | null = null;
+  private wakeLockSentinel: WakeLockSentinel | null = null;
+  private destroyed = false;
+
+  private readonly unsubscribes: Unsubscribe[] = [];
+
+  private readonly handleVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible' && !this.destroyed) {
+      void this.acquireWakeLock();
+    }
+  };
+
+  constructor(options: RacePanelViewOptions) {
+    this.container = options.container;
+    this.sourceMode = options.sourceMode;
+    this.onBack = options.onBack;
+
+    this.panelConfig = loadPanelConfig();
+
+    if (this.sourceMode === 'local') {
+      this.localPersistedSensorConfig = loadSensorConfig();
+      this.sensorConfig = {
+        threshold: this.localPersistedSensorConfig.threshold,
+        cooldownMs: this.localPersistedSensorConfig.cooldownMs,
+        autoAdapt: this.localPersistedSensorConfig.autoAdaptLight,
+      };
+    } else {
+      this.sensorConfig = {
+        threshold: DEFAULT_SENSOR_THRESHOLD,
+        cooldownMs: DEFAULT_SENSOR_COOLDOWN_MS,
+        autoAdapt: true,
+      };
+    }
+
+    this.engine = new RaceEngine({
+      mode: this.panelConfig.sessionMode,
+      targetLaps: this.panelConfig.targetLaps,
+      startGraceMs: Math.max(400, this.sensorConfig.cooldownMs),
+      trackLengthMeters: this.panelConfig.trackLengthMeters,
+      laneNames: this.panelConfig.laneNames,
+    });
+
+    this.audio = new RaceAudio({
+      soundEnabled: this.panelConfig.soundEnabled,
+      voiceEnabled: this.panelConfig.voiceEnabled,
+    });
+
+    this.renderMarkup();
+
+    this.backBtn = this.q<HTMLButtonElement>('#panel-btn-back');
+    this.sensorStatusBadge = this.q<HTMLSpanElement>('#panel-sensor-status');
+    this.pairOrCameraBtn = this.q<HTMLButtonElement>('#panel-btn-pair-or-cam');
+    this.calibrateBtn = this.q<HTMLButtonElement>('#panel-btn-calibrate');
+    this.voiceToggleBtn = this.q<HTMLButtonElement>('#panel-btn-voice');
+    this.settingsBtn = this.q<HTMLButtonElement>('#panel-btn-settings');
+    this.modeRaceBtn = this.q<HTMLButtonElement>('#panel-mode-race');
+    this.modePracticeBtn = this.q<HTMLButtonElement>('#panel-mode-practice');
+    this.lapPresetsContainer = this.q<HTMLDivElement>('#panel-lap-presets');
+    this.errorBannerEl = this.q<HTMLDivElement>('#panel-error-banner');
+
+    this.lightsBarEl = this.q<HTMLElement>('#f1-lights-bar');
+    this.lightEls = Array.from(this.container.querySelectorAll<HTMLSpanElement>('.f1-light'));
+    this.raceStateBannerEl = this.q<HTMLSpanElement>('#race-state-banner');
+
+    this.localCameraDrawerEl = this.container.querySelector<HTMLElement>('#local-camera-drawer');
+    this.localVideoEl = this.container.querySelector<HTMLVideoElement>('#local-camera-video');
+    this.localRoiEl = this.container.querySelector<HTMLDivElement>('#local-roi-overlay');
+    this.localToggleCameraBtn = this.container.querySelector<HTMLButtonElement>('#local-btn-toggle-cam');
+
+    this.podiumSectionEl = this.q<HTMLElement>('#podium-section');
+    this.podiumWinnerEl = this.q<HTMLElement>('#podium-winner');
+    this.podiumSummaryEl = this.q<HTMLElement>('#podium-summary');
+    this.podiumNewRaceBtn = this.q<HTMLButtonElement>('#podium-btn-new-race');
+
+    this.startRaceBtn = this.q<HTMLButtonElement>('#panel-btn-start');
+    this.redFlagBtn = this.q<HTMLButtonElement>('#panel-btn-red-flag');
+    this.resetRaceBtn = this.q<HTMLButtonElement>('#panel-btn-reset');
+
+    this.pairingDialog = this.container.querySelector<HTMLDialogElement>('#pairing-dialog');
+    this.pairingCodeEl = this.container.querySelector<HTMLElement>('#pairing-room-code');
+    this.pairingQrCanvas = this.container.querySelector<HTMLCanvasElement>('#pairing-qr-canvas');
+    this.pairingUrlEl = this.container.querySelector<HTMLElement>('#pairing-url');
+    this.pairingStatusEl = this.container.querySelector<HTMLElement>('#pairing-live-status');
+    this.pairingCopyBtn = this.container.querySelector<HTMLButtonElement>('#pairing-btn-copy');
+    this.pairingRegenBtn = this.container.querySelector<HTMLButtonElement>('#pairing-btn-regen');
+
+    this.settingsDialog = this.q<HTMLDialogElement>('#settings-dialog');
+    this.inputLane1Name = this.q<HTMLInputElement>('#setting-lane-1-name');
+    this.inputLane2Name = this.q<HTMLInputElement>('#setting-lane-2-name');
+    this.inputTargetLaps = this.q<HTMLInputElement>('#setting-target-laps');
+    this.inputTrackLength = this.q<HTMLInputElement>('#setting-track-length');
+    this.toggleSound = this.q<HTMLInputElement>('#setting-sound');
+    this.toggleVoice = this.q<HTMLInputElement>('#setting-voice');
+    this.toggleAutoAdapt = this.q<HTMLInputElement>('#setting-auto-adapt');
+    this.sliderThreshold = this.q<HTMLInputElement>('#setting-threshold');
+    this.outputThreshold = this.q<HTMLOutputElement>('#setting-threshold-out');
+    this.sliderCooldown = this.q<HTMLInputElement>('#setting-cooldown');
+    this.outputCooldown = this.q<HTMLOutputElement>('#setting-cooldown-out');
+    this.sensorSyncNoteEl = this.q<HTMLParagraphElement>('#setting-sensor-note');
+
+    this.laneUi = {
+      1: this.bindLaneCard(1),
+      2: this.bindLaneCard(2),
+    };
+
+    // Inicializar adaptador de sensor (WebRTC Host en iPad o OpticalSensor en Modo Local)
+    if (this.sourceMode === 'remote') {
+      const host = new WebRtcPanelHost({ roomCode: this.panelConfig.roomCode });
+      this.host = host;
+      this.sensorPort = host;
+      this.panelConfig.roomCode = host.getRoomCode();
+      savePanelConfig(this.panelConfig);
+    } else {
+      const localCfg = this.localPersistedSensorConfig!;
+      this.localLapFilter = new LapFilter({
+        threshold: localCfg.threshold,
+        cooldownMs: localCfg.cooldownMs,
+      });
+      this.localSensor = new OpticalSensor({
+        videoElement: this.localVideoEl!,
+        lapFilter: this.localLapFilter,
+        rois: localCfg.rois,
+        autoAdapt: localCfg.autoAdaptLight,
+      });
+      this.sensorPort = this.localSensor;
+
+      this.localRoiOverlay = new RoiOverlay({
+        container: this.localRoiEl!,
+        video: this.localVideoEl!,
+        initialRois: localCfg.rois,
+        onChange: (rois) => {
+          localCfg.rois = rois;
+          this.localSensor?.setRois(rois);
+        },
+        onCommit: (rois) => {
+          localCfg.rois = rois;
+          saveSensorConfig(localCfg);
+        },
+      });
+    }
+
+    if (this.pairingDialog) {
+      attachSafariDialogLightDismiss(this.pairingDialog);
+    }
+    attachSafariDialogLightDismiss(this.settingsDialog);
+
+    this.bindSensorEvents();
+    this.bindUiEvents();
+    this.syncSettingsControls();
+    this.renderSessionModeControls();
+    this.renderVoiceButton();
+    this.renderRaceSnapshot(this.engine.getSnapshot());
+    this.renderSensorStatusBadge();
+
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    void this.acquireWakeLock();
+
+    if (this.host) {
+      void this.startRemoteHost();
+    }
+  }
+
+  private renderMarkup(): void {
+    const isRemote = this.sourceMode === 'remote';
+    const presetButtons = LAP_PRESETS.map(
+      (laps) =>
+        `<button type="button" class="chip-btn" data-lap-preset="${laps}">${laps}</button>`
+    ).join('');
+
+    this.container.innerHTML = `
+      <div class="race-panel-page">
+        <header class="panel-top-bar">
+          <div class="panel-top-left">
+            <button id="panel-btn-back" type="button" class="btn btn-icon-back" aria-label="Volver a inicio">
+              ← Inicio
+            </button>
+            <span id="panel-sensor-status" class="badge badge-conn conn-disconnected" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              ${isRemote ? 'Sensor desconectado' : 'Cámara local detenida'}
+            </span>
+          </div>
+
+          <div class="panel-session-bar" role="group" aria-label="Modo de sesión">
+            <div class="segmented-control">
+              <button id="panel-mode-race" type="button" class="seg-btn is-active">Carrera</button>
+              <button id="panel-mode-practice" type="button" class="seg-btn">Práctica</button>
+            </div>
+            <div id="panel-lap-presets" class="lap-presets" aria-label="Vueltas rápidas">
+              ${presetButtons}
+            </div>
+          </div>
+
+          <div class="panel-top-actions">
+            <button id="panel-btn-pair-or-cam" type="button" class="btn btn-secondary btn-compact">
+              ${isRemote ? 'Emparejar Sensor' : 'Cámara Local'}
+            </button>
+            <button id="panel-btn-calibrate" type="button" class="btn btn-secondary btn-compact" disabled>
+              Calibrar Sensor
+            </button>
+            <button id="panel-btn-voice" type="button" class="btn btn-ghost btn-compact" aria-pressed="true">
+              Voz ON
+            </button>
+            <button id="panel-btn-settings" type="button" class="btn btn-ghost btn-compact">
+              Ajustes
+            </button>
+          </div>
+        </header>
+
+        <div id="panel-error-banner" class="error-banner" role="alert" hidden></div>
+
+        ${
+          !isRemote
+            ? `
+          <section id="local-camera-drawer" class="local-camera-drawer" aria-label="Cámara local y ROIs">
+            <div class="local-camera-stage">
+              <video id="local-camera-video" playsinline muted autoplay></video>
+              <div id="local-roi-overlay" class="roi-overlay"></div>
+            </div>
+            <div class="local-camera-actions">
+              <p class="local-camera-tip">
+                Inicia la cámara, arrastra <strong>C1</strong> y <strong>C2</strong> sobre los carriles y pulsa <strong>Calibrar Sensor</strong>.
+              </p>
+              <button id="local-btn-toggle-cam" type="button" class="btn btn-primary btn-compact">
+                Iniciar Cámara
+              </button>
+            </div>
+          </section>
+        `
+            : ''
+        }
+
+        <section id="f1-lights-bar" class="f1-lights-bar" aria-label="Semáforo de salida F1">
+          <div class="f1-lights-group" aria-hidden="true">
+            <span class="f1-light" data-light="1"></span>
+            <span class="f1-light" data-light="2"></span>
+            <span class="f1-light" data-light="3"></span>
+            <span class="f1-light" data-light="4"></span>
+            <span class="f1-light" data-light="5"></span>
+          </div>
+          <span id="race-state-banner" class="race-state-banner" aria-live="polite">
+            Listo para la salida
+          </span>
+        </section>
+
+        <section id="podium-section" class="podium-section" aria-live="polite" hidden>
+          <div class="podium-card">
+            <span class="podium-eyebrow">BANDERA A CUADROS · PODIO FINAL</span>
+            <h2 id="podium-winner" class="podium-winner">Ganador: Carril 1</h2>
+            <div id="podium-summary" class="podium-summary"></div>
+            <button id="podium-btn-new-race" type="button" class="btn btn-primary">
+              Preparar Nueva Carrera
+            </button>
+          </div>
+        </section>
+
+        <main class="panel-telemetry-grid" aria-label="Telemetría de carrera">
+          ${this.renderRaceLaneCard(1)}
+          ${this.renderRaceLaneCard(2)}
+        </main>
+
+        <footer class="panel-bottom-controls">
+          <button id="panel-btn-start" type="button" class="btn btn-start-race">
+            Iniciar Carrera
+          </button>
+          <button id="panel-btn-red-flag" type="button" class="btn btn-red-flag" disabled>
+            Bandera Roja
+          </button>
+          <button id="panel-btn-reset" type="button" class="btn btn-ghost btn-large">
+            Reiniciar
+          </button>
+        </footer>
+
+        ${
+          isRemote
+            ? `
+          <dialog id="pairing-dialog" class="app-dialog" closedby="any" aria-labelledby="pairing-dialog-title">
+            <div class="dialog-header">
+              <h1 id="pairing-dialog-title">Emparejar Sensor (iPhone)</h1>
+              <form method="dialog">
+                <button type="submit" class="btn btn-ghost btn-compact" aria-label="Cerrar diálogo">✕</button>
+              </form>
+            </div>
+            <div class="pairing-modal-body">
+              <div class="qr-frame">
+                <canvas id="pairing-qr-canvas" width="220" height="220"></canvas>
+              </div>
+              <div class="pairing-modal-info">
+                <span class="pairing-code-label">Código de sala</span>
+                <div id="pairing-room-code" class="pairing-code-big">----</div>
+                <p id="pairing-live-status" class="pairing-live-status" aria-live="polite">
+                  Esperando conexión del iPhone…
+                </p>
+                <p class="pairing-instructions">
+                  1. Abre la cámara del iPhone y apunta al QR (o entra en Modo Sensor e introduce el código).<br />
+                  2. Asegúrate de que ambos dispositivos estén en la misma red Wi-Fi.
+                </p>
+                <code id="pairing-url" class="pairing-url"></code>
+                <div class="pairing-modal-actions">
+                  <button id="pairing-btn-copy" type="button" class="btn btn-secondary btn-compact">
+                    Copiar enlace
+                  </button>
+                  <button id="pairing-btn-regen" type="button" class="btn btn-ghost btn-compact">
+                    Nuevo código
+                  </button>
+                </div>
+              </div>
+            </div>
+          </dialog>
+        `
+            : ''
+        }
+
+        <dialog id="settings-dialog" class="app-dialog" closedby="any" aria-labelledby="settings-dialog-title">
+          <div class="dialog-header">
+            <h1 id="settings-dialog-title">Ajustes de Carrera y Sensor</h1>
+            <form method="dialog">
+              <button type="submit" class="btn btn-ghost btn-compact" aria-label="Cerrar ajustes">✕</button>
+            </form>
+          </div>
+          <div class="settings-modal-body">
+            <section class="settings-group">
+              <h2>Pilotos y Pista</h2>
+              <div class="settings-two-col">
+                <label class="field">
+                  <span>Nombre Carril 1 (Cian)</span>
+                  <input id="setting-lane-1-name" type="text" maxlength="28" value="Carril 1" />
+                </label>
+                <label class="field">
+                  <span>Nombre Carril 2 (Naranja)</span>
+                  <input id="setting-lane-2-name" type="text" maxlength="28" value="Carril 2" />
+                </label>
+              </div>
+              <div class="settings-two-col">
+                <label class="field">
+                  <span>Vueltas de carrera</span>
+                  <input id="setting-target-laps" type="number" min="1" max="999" step="1" value="15" />
+                </label>
+                <label class="field">
+                  <span>Longitud de pista (m)</span>
+                  <input id="setting-track-length" type="number" min="0" max="500" step="0.01" value="5.36" />
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-group">
+              <h2>Audio y Locución</h2>
+              <label class="toggle-row" for="setting-sound">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Efectos de sonido F1</span>
+                  <span class="toggle-hint">Semáforo, paso de vuelta, vuelta rápida y meta</span>
+                </span>
+                <input id="setting-sound" class="toggle-switch" type="checkbox" role="switch" checked />
+              </label>
+              <label class="toggle-row" for="setting-voice">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Locución por voz (Español)</span>
+                  <span class="toggle-hint">Anuncia vuelta rápida, última vuelta y ganador</span>
+                </span>
+                <input id="setting-voice" class="toggle-switch" type="checkbox" role="switch" checked />
+              </label>
+            </section>
+
+            <section class="settings-group">
+              <h2>Sensor Óptico ${isRemote ? '(Control Remoto)' : '(Local)'}</h2>
+              <p id="setting-sensor-note" class="settings-note">
+                ${
+                  isRemote
+                    ? 'Los cambios se envían al iPhone al instante y se guardan en su memoria.'
+                    : 'Ajustes aplicados directamente al detector óptico local.'
+                }
+              </p>
+              <label class="toggle-row" for="setting-auto-adapt">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Adaptación automática de luz</span>
+                  <span class="toggle-hint">Absorbe cambios lentos de exposición y sombras</span>
+                </span>
+                <input id="setting-auto-adapt" class="toggle-switch" type="checkbox" role="switch" checked />
+              </label>
+
+              <div class="slider-group">
+                <div class="slider-header">
+                  <label for="setting-threshold">Umbral de detección (Threshold)</label>
+                  <output id="setting-threshold-out" for="setting-threshold">45</output>
+                </div>
+                <input id="setting-threshold" type="range" min="5" max="150" step="1" value="45" />
+              </div>
+
+              <div class="slider-group">
+                <div class="slider-header">
+                  <label for="setting-cooldown">Cooldown mínimo entre vueltas</label>
+                  <output id="setting-cooldown-out" for="setting-cooldown">2500 ms (2.5 s)</output>
+                </div>
+                <input id="setting-cooldown" type="range" min="500" max="10000" step="100" value="2500" />
+              </div>
+            </section>
+          </div>
+          <div class="dialog-footer">
+            <form method="dialog">
+              <button type="submit" class="btn btn-primary" autofocus>Listo</button>
+            </form>
+          </div>
+        </dialog>
+      </div>
+    `;
+  }
+
+  private renderRaceLaneCard(lane: LaneId): string {
+    return `
+      <article id="race-card-${lane}" class="race-lane-card lane-${lane}" data-lane="${lane}">
+        <div class="race-card-top">
+          <div class="race-pos-group">
+            <span id="race-lane-${lane}-pos" class="race-position">${lane}º</span>
+            <div class="race-driver-block">
+              <span class="race-lane-tag">Carril ${lane}</span>
+              <h2 id="race-lane-${lane}-name" class="race-driver-name">Carril ${lane}</h2>
+            </div>
+          </div>
+          <span id="race-lane-${lane}-gap" class="race-gap-badge">En parrilla</span>
+        </div>
+
+        <div class="race-lap-hero">
+          <span class="race-lap-label">VUELTAS</span>
+          <div class="race-lap-counter">
+            <span id="race-lane-${lane}-laps" class="race-lap-number">0</span>
+            <span id="race-lane-${lane}-laps-target" class="race-lap-target">/ 15</span>
+          </div>
+        </div>
+
+        <div class="race-times-grid">
+          <div class="race-time-box">
+            <span class="race-time-label">Última vuelta</span>
+            <span id="race-lane-${lane}-last" class="race-time-value">--.-- s</span>
+            <span id="race-lane-${lane}-speed" class="race-speed-value">-- km/h (1:43)</span>
+          </div>
+
+          <div id="race-lane-${lane}-best-box" class="race-time-box race-best-box">
+            <div class="race-best-header">
+              <span class="race-time-label">Mejor vuelta</span>
+              <span id="race-lane-${lane}-vr" class="vr-badge" hidden>VR</span>
+            </div>
+            <span id="race-lane-${lane}-best" class="race-time-value">--.-- s</span>
+          </div>
+        </div>
+
+        <div class="race-mini-signal" aria-label="Señal en vivo Carril ${lane}">
+          <div class="mini-signal-header">
+            <span>Señal sensor</span>
+            <span id="race-lane-${lane}-signal-text" class="mini-signal-val">0</span>
+          </div>
+          <div class="meter-track meter-track-slim">
+            <div id="race-lane-${lane}-signal-bar" class="meter-fill"></div>
+            <div id="race-lane-${lane}-signal-threshold" class="meter-threshold"></div>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  private q<T extends HTMLElement>(selector: string): T {
+    const el = this.container.querySelector<T>(selector);
+    if (!el) {
+      throw new Error(`Elemento DOM requerido no encontrado en RacePanelView: ${selector}`);
+    }
+    return el;
+  }
+
+  private bindLaneCard(lane: LaneId) {
+    return {
+      card: this.q<HTMLElement>(`#race-card-${lane}`),
+      position: this.q<HTMLElement>(`#race-lane-${lane}-pos`),
+      name: this.q<HTMLElement>(`#race-lane-${lane}-name`),
+      gap: this.q<HTMLElement>(`#race-lane-${lane}-gap`),
+      laps: this.q<HTMLElement>(`#race-lane-${lane}-laps`),
+      lapsTarget: this.q<HTMLElement>(`#race-lane-${lane}-laps-target`),
+      lastLap: this.q<HTMLElement>(`#race-lane-${lane}-last`),
+      scaleSpeed: this.q<HTMLElement>(`#race-lane-${lane}-speed`),
+      bestLap: this.q<HTMLElement>(`#race-lane-${lane}-best`),
+      bestLapCard: this.q<HTMLElement>(`#race-lane-${lane}-best-box`),
+      vrBadge: this.q<HTMLElement>(`#race-lane-${lane}-vr`),
+      signalBar: this.q<HTMLElement>(`#race-lane-${lane}-signal-bar`),
+      signalThreshold: this.q<HTMLElement>(`#race-lane-${lane}-signal-threshold`),
+      signalText: this.q<HTMLElement>(`#race-lane-${lane}-signal-text`),
+      flashTimer: null as number | null,
+    };
+  }
+
+  private async startRemoteHost(): Promise<void> {
+    if (!this.host) {
+      return;
+    }
+    this.updatePairingModalContent();
+    try {
+      await this.host.start();
+      this.clearError();
+      this.updatePairingModalContent();
+    } catch {
+      this.showError(
+        'No se pudo registrar la sala en el servidor de señalización PeerJS. Verifica la conexión Wi-Fi y reintenta.'
+      );
+    }
+  }
+
+  private bindSensorEvents(): void {
+    this.unsubscribes.push(
+      this.sensorPort.onPass((event) => {
+        this.handleLanePass(event);
+      }),
+      this.sensorPort.onSignal((reading) => {
+        this.handleSignalReading(reading);
+      }),
+      this.sensorPort.onMetrics((metrics) => {
+        this.latestMetrics = metrics;
+        this.renderSensorStatusBadge();
+      })
+    );
+
+    if (this.host) {
+      this.unsubscribes.push(
+        this.host.onConnectionState((state) => {
+          this.connectionState = state;
+          this.renderSensorStatusBadge();
+          this.updatePairingLiveStatus();
+          if (state === 'connected') {
+            this.calibrateBtn.disabled = false;
+            if (this.pairingDialog?.open) {
+              window.setTimeout(() => {
+                if (this.connectionState === 'connected' && this.pairingDialog?.open) {
+                  this.pairingDialog.close();
+                }
+              }, 900);
+            }
+          } else {
+            this.isRemoteCalibrating = false;
+            this.calibrateBtn.disabled = true;
+            this.calibrateBtn.textContent = 'Calibrar Sensor';
+            this.calibrateBtn.classList.remove('is-success', 'needs-recalibration');
+          }
+        }),
+        this.host.onCalibrationState((msg) => {
+          this.handleRemoteCalibrationState(msg);
+        }),
+        this.host.onRemoteConfig((remoteCfg) => {
+          this.sensorConfig = remoteCfg;
+          this.engine.updateConfig({
+            startGraceMs: Math.max(400, remoteCfg.cooldownMs),
+          });
+          this.syncSensorSlidersFromState();
+        }),
+        this.host.onRoomCodeChange((roomCode) => {
+          this.panelConfig.roomCode = roomCode;
+          savePanelConfig(this.panelConfig);
+          this.updatePairingModalContent();
+        })
+      );
+    }
+  }
+
+  private bindUiEvents(): void {
+    this.backBtn.addEventListener('click', () => {
+      this.onBack();
+    });
+
+    this.pairOrCameraBtn.addEventListener('click', () => {
+      if (this.sourceMode === 'remote') {
+        this.openPairingModal();
+      } else if (this.localCameraDrawerEl) {
+        this.localCameraDrawerEl.hidden = !this.localCameraDrawerEl.hidden;
+        if (!this.localCameraDrawerEl.hidden) {
+          this.localRoiOverlay?.updateLayout();
+        }
+      }
+    });
+
+    this.localToggleCameraBtn?.addEventListener('click', () => {
+      this.audio.unlock();
+      void this.toggleLocalCamera();
+    });
+
+    this.calibrateBtn.addEventListener('click', () => {
+      this.audio.unlock();
+      void this.triggerCalibration();
+    });
+
+    this.voiceToggleBtn.addEventListener('click', () => {
+      this.audio.unlock();
+      const next = !this.panelConfig.voiceEnabled;
+      this.panelConfig.voiceEnabled = next;
+      this.audio.setVoiceEnabled(next);
+      this.toggleVoice.checked = next;
+      this.renderVoiceButton();
+      savePanelConfig(this.panelConfig);
+    });
+
+    this.settingsBtn.addEventListener('click', () => {
+      this.syncSettingsControls();
+      this.settingsDialog.showModal();
+    });
+
+    this.modeRaceBtn.addEventListener('click', () => {
+      this.setSessionMode('RACE');
+    });
+
+    this.modePracticeBtn.addEventListener('click', () => {
+      this.setSessionMode('PRACTICE');
+    });
+
+    this.lapPresetsContainer.addEventListener('click', (event) => {
+      const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-lap-preset]');
+      if (!target) {
+        return;
+      }
+      const laps = Number(target.dataset.lapPreset);
+      if (Number.isFinite(laps) && laps >= 1) {
+        this.setTargetLaps(laps);
+      }
+    });
+
+    this.startRaceBtn.addEventListener('click', () => {
+      // Desbloqueo síncrono obligatorio en Safari iPadOS para AudioContext y SpeechSynthesis
+      this.audio.unlock();
+      this.handleStartRaceClick();
+    });
+
+    this.redFlagBtn.addEventListener('click', () => {
+      this.audio.unlock();
+      this.handleRedFlagClick();
+    });
+
+    this.resetRaceBtn.addEventListener('click', () => {
+      this.resetRace();
+    });
+
+    this.podiumNewRaceBtn.addEventListener('click', () => {
+      this.resetRace();
+    });
+
+    this.pairingCopyBtn?.addEventListener('click', () => {
+      if (!this.host || !this.pairingCopyBtn) {
+        return;
+      }
+      const url = this.host.getPairingUrl();
+      void navigator.clipboard?.writeText(url).then(() => {
+        if (!this.pairingCopyBtn) {
+          return;
+        }
+        this.pairingCopyBtn.textContent = 'Enlace copiado ✓';
+        window.setTimeout(() => {
+          if (this.pairingCopyBtn) {
+            this.pairingCopyBtn.textContent = 'Copiar enlace';
+          }
+        }, 1600);
+      });
+    });
+
+    this.pairingRegenBtn?.addEventListener('click', () => {
+      if (!this.host) {
+        return;
+      }
+      void this.host.regenerateRoomCode().then(() => {
+        this.updatePairingModalContent();
+      });
+    });
+
+    // Ajustes en caliente
+    const onNameChange = (): void => {
+      this.panelConfig.laneNames = {
+        1: this.inputLane1Name.value.trim() || 'Carril 1',
+        2: this.inputLane2Name.value.trim() || 'Carril 2',
+      };
+      const snap = this.engine.updateConfig({ laneNames: this.panelConfig.laneNames });
+      this.renderRaceSnapshot(snap);
+      savePanelConfig(this.panelConfig);
+    };
+    this.inputLane1Name.addEventListener('input', onNameChange);
+    this.inputLane2Name.addEventListener('input', onNameChange);
+
+    this.inputTargetLaps.addEventListener('change', () => {
+      const value = Math.max(1, Math.min(999, Math.round(Number(this.inputTargetLaps.value) || 15)));
+      this.setTargetLaps(value);
+    });
+
+    this.inputTrackLength.addEventListener('change', () => {
+      const value = Math.max(0, Math.min(500, Number(this.inputTrackLength.value) || 0));
+      this.panelConfig.trackLengthMeters = value;
+      const snap = this.engine.updateConfig({ trackLengthMeters: value });
+      this.renderRaceSnapshot(snap);
+      savePanelConfig(this.panelConfig);
+    });
+
+    this.toggleSound.addEventListener('change', () => {
+      this.panelConfig.soundEnabled = this.toggleSound.checked;
+      this.audio.setSoundEnabled(this.panelConfig.soundEnabled);
+      savePanelConfig(this.panelConfig);
+    });
+
+    this.toggleVoice.addEventListener('change', () => {
+      this.panelConfig.voiceEnabled = this.toggleVoice.checked;
+      this.audio.setVoiceEnabled(this.panelConfig.voiceEnabled);
+      this.renderVoiceButton();
+      savePanelConfig(this.panelConfig);
+    });
+
+    this.toggleAutoAdapt.addEventListener('change', () => {
+      this.pushSensorConfigChange({ autoAdapt: this.toggleAutoAdapt.checked });
+    });
+
+    this.sliderThreshold.addEventListener('input', () => {
+      const threshold = Math.round(Number(this.sliderThreshold.value));
+      updateRangeProgressVar(this.sliderThreshold);
+      this.outputThreshold.textContent = String(threshold);
+      this.pushSensorConfigChange({ threshold });
+    });
+
+    this.sliderCooldown.addEventListener('input', () => {
+      const cooldownMs = Math.round(Number(this.sliderCooldown.value));
+      updateRangeProgressVar(this.sliderCooldown);
+      this.outputCooldown.textContent = `${cooldownMs} ms (${(cooldownMs / 1000).toFixed(1)} s)`;
+      this.pushSensorConfigChange({ cooldownMs });
+    });
+  }
+
+  private pushSensorConfigChange(partial: Partial<SensorRuntimeConfig>): void {
+    this.sensorConfig = {
+      ...this.sensorConfig,
+      ...partial,
+    };
+
+    if (partial.cooldownMs !== undefined) {
+      this.engine.updateConfig({
+        startGraceMs: Math.max(400, partial.cooldownMs),
+      });
+    }
+
+    this.renderMiniThresholdMarks();
+
+    if (this.host) {
+      this.host.sendConfig(partial);
+    } else if (this.localSensor && this.localPersistedSensorConfig) {
+      if (partial.threshold !== undefined) {
+        this.localSensor.updateFilterConfig({ threshold: partial.threshold });
+        this.localPersistedSensorConfig.threshold = partial.threshold;
+      }
+      if (partial.cooldownMs !== undefined) {
+        this.localSensor.updateFilterConfig({ cooldownMs: partial.cooldownMs });
+        this.localPersistedSensorConfig.cooldownMs = partial.cooldownMs;
+      }
+      if (partial.autoAdapt !== undefined) {
+        this.localSensor.setAutoAdapt(partial.autoAdapt);
+        this.localPersistedSensorConfig.autoAdaptLight = partial.autoAdapt;
+      }
+      saveSensorConfig(this.localPersistedSensorConfig);
+    }
+  }
+
+  private setSessionMode(mode: SessionMode): void {
+    if (this.engine.getStatus() === 'RUNNING' || this.engine.getStatus() === 'COUNTDOWN') {
+      return;
+    }
+    this.panelConfig.sessionMode = mode;
+    savePanelConfig(this.panelConfig);
+    const snap = this.engine.updateConfig({ mode });
+    this.renderSessionModeControls();
+    this.renderRaceSnapshot(snap);
+  }
+
+  private setTargetLaps(laps: number): void {
+    this.panelConfig.targetLaps = laps;
+    this.inputTargetLaps.value = String(laps);
+    savePanelConfig(this.panelConfig);
+    const snap = this.engine.updateConfig({ targetLaps: laps });
+    this.renderSessionModeControls();
+    this.renderRaceSnapshot(snap);
+  }
+
+  private handleStartRaceClick(): void {
+    const status = this.engine.getStatus();
+    if (status === 'RUNNING' || status === 'COUNTDOWN') {
+      return;
+    }
+
+    if (status === 'FINISHED') {
+      this.engine.reset();
+    }
+
+    if (this.panelConfig.sessionMode === 'PRACTICE') {
+      this.cancelCountdownTimers();
+      this.clearF1Lights();
+      this.engine.startRace(this.getSensorNowMs());
+      this.audio.playLightsOut();
+      this.raceStateBannerEl.textContent = 'Práctica libre activa';
+      this.lightsBarEl.classList.remove('is-red-flag', 'is-countdown');
+      this.lightsBarEl.classList.add('is-green');
+      this.renderRaceSnapshot(this.engine.getSnapshot());
+      return;
+    }
+
+    // Modo RACE: secuencia oficial de 5 luces rojas F1 (1 por segundo) -> apagado simultáneo
+    this.runF1Countdown();
+  }
+
+  private runF1Countdown(): void {
+    this.cancelCountdownTimers();
+    this.clearF1Lights();
+    this.podiumSectionEl.hidden = true;
+
+    if (!this.engine.startCountdown()) {
+      return;
+    }
+
+    this.lightsBarEl.classList.remove('is-green', 'is-red-flag');
+    this.lightsBarEl.classList.add('is-countdown');
+    this.raceStateBannerEl.textContent = 'Preparados…';
+    this.renderRaceSnapshot(this.engine.getSnapshot());
+
+    for (let i = 0; i < F1_LIGHT_COUNT; i += 1) {
+      const timerId = window.setTimeout(() => {
+        if (this.destroyed || this.engine.getStatus() !== 'COUNTDOWN') {
+          return;
+        }
+        this.lightEls[i]?.classList.add('is-on');
+        this.audio.playCountdownLight();
+        this.raceStateBannerEl.textContent = `Semáforo ${i + 1} / ${F1_LIGHT_COUNT}`;
+      }, i * F1_LIGHT_STEP_MS);
+      this.countdownTimerIds.push(timerId);
+    }
+
+    const lightsOutTimerId = window.setTimeout(() => {
+      if (this.destroyed || this.engine.getStatus() !== 'COUNTDOWN') {
+        return;
+      }
+      this.clearF1Lights();
+      this.lightsBarEl.classList.remove('is-countdown');
+      this.lightsBarEl.classList.add('is-green');
+      this.raceStateBannerEl.textContent = '¡SALIDA!';
+
+      this.engine.startRace(this.getSensorNowMs());
+      this.audio.playLightsOut();
+      this.renderRaceSnapshot(this.engine.getSnapshot());
+
+      this.lightsOutBannerTimerId = window.setTimeout(() => {
+        if (this.engine.getStatus() === 'RUNNING') {
+          this.raceStateBannerEl.textContent = 'Carrera en curso';
+        }
+        this.lightsOutBannerTimerId = null;
+      }, 2200);
+    }, F1_LIGHT_COUNT * F1_LIGHT_STEP_MS);
+
+    this.countdownTimerIds.push(lightsOutTimerId);
+  }
+
+  private handleRedFlagClick(): void {
+    const status = this.engine.getStatus();
+    if (status === 'RUNNING') {
+      this.engine.pause(this.getSensorNowMs());
+      this.audio.playRedFlag();
+      this.lightsBarEl.classList.remove('is-green');
+      this.lightsBarEl.classList.add('is-red-flag');
+      this.raceStateBannerEl.textContent = 'BANDERA ROJA · Carrera pausada';
+      this.renderRaceSnapshot(this.engine.getSnapshot());
+    } else if (status === 'PAUSED') {
+      this.engine.resume(this.getSensorNowMs());
+      this.audio.playLightsOut();
+      this.lightsBarEl.classList.remove('is-red-flag');
+      this.lightsBarEl.classList.add('is-green');
+      this.raceStateBannerEl.textContent = 'Bandera verde · Carrera reanudada';
+      this.renderRaceSnapshot(this.engine.getSnapshot());
+    }
+  }
+
+  private resetRace(): void {
+    this.cancelCountdownTimers();
+    this.clearF1Lights();
+    this.audio.cancelSpeech();
+    this.localSensor?.resetLapFilter();
+    const snap = this.engine.reset();
+    this.lightsBarEl.classList.remove('is-green', 'is-red-flag', 'is-countdown');
+    this.raceStateBannerEl.textContent =
+      this.panelConfig.sessionMode === 'RACE' ? 'Listo para la salida' : 'Listo para práctica libre';
+    this.podiumSectionEl.hidden = true;
+    this.renderRaceSnapshot(snap);
+  }
+
+  private handleLanePass(event: LanePassEvent): void {
+    const result = this.engine.registerPass(event);
+    if (!result.accepted) {
+      return;
+    }
+
+    this.flashLaneCard(result.lane);
+    this.renderRaceSnapshot(result.snapshot);
+
+    const driverName = result.snapshot.lanes[result.lane].name;
+
+    if (result.isRaceFinished) {
+      this.lightsBarEl.classList.remove('is-green', 'is-red-flag', 'is-countdown');
+      this.raceStateBannerEl.textContent = `¡Carrera terminada! Gana ${driverName}`;
+      this.audio.playRaceFinish();
+      this.audio.announceRaceWinner(driverName);
+      this.renderPodium(result.snapshot);
+      return;
+    }
+
+    if (result.isFlyingStart) {
+      this.audio.playLanePass(result.lane);
+      return;
+    }
+
+    if (result.isImprovedSessionRecord) {
+      this.audio.playFastestLap();
+      this.audio.announceFastestLap(driverName);
+    } else {
+      this.audio.playLanePass(result.lane);
+    }
+
+    if (result.isFinalLap) {
+      this.audio.announceFinalLap(driverName);
+    }
+  }
+
+  private handleSignalReading(reading: LaneSignalReading): void {
+    const ui = this.laneUi[reading.lane];
+    const clamped = Math.min(255, Math.max(0, reading.value));
+    ui.signalBar.style.transform = `scaleX(${(clamped / 255).toFixed(4)})`;
+    ui.signalText.textContent = String(Math.round(clamped));
+  }
+
+  private async toggleLocalCamera(): Promise<void> {
+    if (!this.localSensor || !this.localToggleCameraBtn) {
+      return;
+    }
+
+    if (this.localSensor.isRunning()) {
+      this.localSensor.stop();
+      this.connectionState = 'disconnected';
+      this.localToggleCameraBtn.textContent = 'Iniciar Cámara';
+      this.localToggleCameraBtn.classList.remove('is-running');
+      this.calibrateBtn.disabled = true;
+      this.renderSensorStatusBadge();
+      return;
+    }
+
+    this.clearError();
+    this.localToggleCameraBtn.disabled = true;
+    this.localToggleCameraBtn.textContent = 'Iniciando…';
+    try {
+      await this.localSensor.start();
+      this.connectionState = 'connected';
+      this.localRoiOverlay?.updateLayout();
+      this.localToggleCameraBtn.textContent = 'Detener Cámara';
+      this.localToggleCameraBtn.classList.add('is-running');
+      this.calibrateBtn.disabled = false;
+      this.renderSensorStatusBadge();
+    } catch (error) {
+      this.showError(
+        error instanceof Error ? error.message : 'No se pudo iniciar la cámara local.'
+      );
+      this.localToggleCameraBtn.textContent = 'Iniciar Cámara';
+      this.localToggleCameraBtn.classList.remove('is-running');
+      this.calibrateBtn.disabled = true;
+    } finally {
+      this.localToggleCameraBtn.disabled = false;
+    }
+  }
+
+  private async triggerCalibration(): Promise<void> {
+    if (this.host) {
+      if (this.isRemoteCalibrating) {
+        return;
+      }
+      this.isRemoteCalibrating = true;
+      this.calibrateBtn.disabled = true;
+      this.calibrateBtn.textContent = 'Solicitando…';
+      try {
+        await this.host.calibrate();
+      } catch (error) {
+        this.showError(
+          error instanceof Error ? error.message : 'Error al calibrar el sensor remoto.'
+        );
+        this.isRemoteCalibrating = false;
+        this.calibrateBtn.disabled = this.connectionState !== 'connected';
+        this.calibrateBtn.textContent = 'Calibrar Sensor';
+      }
+      return;
+    }
+
+    // Calibración local con cuenta atrás 3..2..1
+    if (!this.localSensor || !this.localSensor.isRunning() || this.localCalibrationRunning) {
+      return;
+    }
+
+    this.localCalibrationRunning = true;
+    this.calibrateBtn.disabled = true;
+    this.calibrateBtn.classList.remove('is-success', 'needs-recalibration');
+
+    for (let s = 3; s >= 1; s -= 1) {
+      if (this.destroyed || !this.localSensor.isRunning()) {
+        this.localCalibrationRunning = false;
+        return;
+      }
+      this.calibrateBtn.textContent = `Calibrando ${s}…`;
+      await new Promise<void>((resolve) => {
+        this.localCalibTimerId = window.setTimeout(() => {
+          this.localCalibTimerId = null;
+          resolve();
+        }, 1000);
+      });
+    }
+
+    if (this.destroyed || !this.localSensor.isRunning()) {
+      this.localCalibrationRunning = false;
+      return;
+    }
+
+    this.calibrateBtn.textContent = 'Capturando…';
+    try {
+      await this.localSensor.calibrate();
+      this.audio.playCalibrationDone();
+      this.calibrateBtn.textContent = 'Calibrado ✓';
+      this.calibrateBtn.classList.add('is-success');
+      window.setTimeout(() => {
+        if (!this.destroyed) {
+          this.calibrateBtn.textContent = 'Calibrar Sensor';
+          this.calibrateBtn.classList.remove('is-success');
+        }
+      }, 1800);
+    } catch {
+      this.calibrateBtn.textContent = 'Calibrar Sensor';
+    } finally {
+      this.localCalibrationRunning = false;
+      this.calibrateBtn.disabled = !this.localSensor.isRunning();
+    }
+  }
+
+  private handleRemoteCalibrationState(msg: CalibrationStateMessage): void {
+    switch (msg.state) {
+      case 'countdown':
+        this.isRemoteCalibrating = true;
+        this.calibrateBtn.disabled = true;
+        this.calibrateBtn.classList.remove('is-success', 'needs-recalibration');
+        this.calibrateBtn.textContent = `Calibrando ${msg.secondsLeft ?? ''}…`;
+        return;
+
+      case 'capturing':
+        this.isRemoteCalibrating = true;
+        this.calibrateBtn.disabled = true;
+        this.calibrateBtn.textContent = 'Capturando…';
+        return;
+
+      case 'done':
+        this.isRemoteCalibrating = false;
+        this.calibrateBtn.disabled = this.connectionState !== 'connected';
+        this.calibrateBtn.textContent = 'Calibrado ✓';
+        this.calibrateBtn.classList.add('is-success');
+        this.calibrateBtn.classList.remove('needs-recalibration');
+        this.audio.playCalibrationDone();
+        window.setTimeout(() => {
+          if (!this.destroyed && !this.isRemoteCalibrating) {
+            this.calibrateBtn.textContent = 'Calibrar Sensor';
+            this.calibrateBtn.classList.remove('is-success');
+          }
+        }, 2000);
+        return;
+
+      case 'idle':
+        this.isRemoteCalibrating = false;
+        this.calibrateBtn.disabled = this.connectionState !== 'connected';
+        this.calibrateBtn.textContent = 'Calibrar Sensor';
+        return;
+    }
+  }
+
+  private openPairingModal(): void {
+    if (!this.pairingDialog || !this.host) {
+      return;
+    }
+    this.updatePairingModalContent();
+    this.pairingDialog.showModal();
+  }
+
+  private updatePairingModalContent(): void {
+    if (!this.host || !this.pairingCodeEl || !this.pairingUrlEl || !this.pairingQrCanvas) {
+      return;
+    }
+    const roomCode = this.host.getRoomCode();
+    const pairingUrl = this.host.getPairingUrl();
+
+    this.pairingCodeEl.textContent = roomCode;
+    this.pairingUrlEl.textContent = pairingUrl;
+    this.pairOrCameraBtn.textContent = `Emparejar (${roomCode})`;
+    this.updatePairingLiveStatus();
+
+    void QRCode.toCanvas(this.pairingQrCanvas, pairingUrl, {
+      width: 220,
+      margin: 2,
+      color: {
+        dark: '#0b0f17',
+        light: '#ffffff',
+      },
+    });
+  }
+
+  private updatePairingLiveStatus(): void {
+    if (!this.pairingStatusEl) {
+      return;
+    }
+    switch (this.connectionState) {
+      case 'connected':
+        this.pairingStatusEl.textContent = '✓ Sensor iPhone conectado y listo.';
+        this.pairingStatusEl.className = 'pairing-live-status is-connected';
+        break;
+      case 'connecting':
+      case 'reconnecting':
+        this.pairingStatusEl.textContent = 'Conectando con el sensor…';
+        this.pairingStatusEl.className = 'pairing-live-status is-connecting';
+        break;
+      case 'disconnected':
+        this.pairingStatusEl.textContent = 'Esperando conexión del iPhone…';
+        this.pairingStatusEl.className = 'pairing-live-status';
+        break;
+    }
+  }
+
+  private renderSensorStatusBadge(): void {
+    const badge = this.sensorStatusBadge;
+
+    if (this.sourceMode === 'local') {
+      const running = this.localSensor?.isRunning() ?? false;
+      if (!running) {
+        badge.className = 'badge badge-conn conn-disconnected';
+        badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Cámara local detenida`;
+        return;
+      }
+      const calSuffix = this.latestMetrics.isCalibrated ? 'Calibrada' : 'Sin calibrar';
+      badge.className = `badge badge-conn ${this.latestMetrics.isCalibrated ? 'conn-connected' : 'conn-reconnecting'}`;
+      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Local · ${this.latestMetrics.fps} FPS · ${calSuffix}`;
+      this.calibrateBtn.classList.toggle('needs-recalibration', !this.latestMetrics.isCalibrated);
+      return;
+    }
+
+    if (this.connectionState === 'connected') {
+      const latency = this.host?.getLatencyMs();
+      const latencyPart = latency !== null && latency !== undefined ? ` · ${latency} ms` : '';
+      const calPart = this.latestMetrics.isCalibrated ? '' : ' · Sin calibrar';
+      const variant = this.latestMetrics.isCalibrated ? 'conn-connected' : 'conn-reconnecting';
+      badge.className = `badge badge-conn ${variant}`;
+      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Conectado · ${this.latestMetrics.fps} FPS${latencyPart}${calPart}`;
+      if (!this.isRemoteCalibrating) {
+        this.calibrateBtn.classList.toggle('needs-recalibration', !this.latestMetrics.isCalibrated);
+      }
+    } else if (this.connectionState === 'connecting' || this.connectionState === 'reconnecting') {
+      badge.className = 'badge badge-conn conn-reconnecting';
+      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Reconectando sensor…`;
+    } else {
+      badge.className = 'badge badge-conn conn-disconnected';
+      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Sensor desconectado`;
+    }
+  }
+
+  private renderRaceSnapshot(snapshot: RaceSnapshot): void {
+    const isRace = snapshot.config.mode === 'RACE';
+    const isRunning = snapshot.status === 'RUNNING';
+    const isPaused = snapshot.status === 'PAUSED';
+    const isCountdown = snapshot.status === 'COUNTDOWN';
+    const isFinished = snapshot.status === 'FINISHED';
+
+    for (const laneId of LANE_IDS) {
+      const lane = snapshot.lanes[laneId];
+      const ui = this.laneUi[laneId];
+
+      ui.position.textContent = `${lane.position}º`;
+      ui.name.textContent = lane.name;
+      ui.laps.textContent = String(lane.laps);
+      ui.lapsTarget.textContent = isRace ? `/ ${snapshot.config.targetLaps}` : 'vtas';
+      ui.lastLap.textContent =
+        !isRace && lane.laps === 0 && lane.hasStartedFlyingLap
+          ? 'En vuelta…'
+          : formatLapMs(lane.lastLapMs);
+
+      ui.scaleSpeed.textContent =
+        lane.avgScaleSpeedKmh !== null
+          ? `${Math.round(lane.avgScaleSpeedKmh)} km/h (1:${snapshot.config.scaleFactor})`
+          : snapshot.config.trackLengthMeters > 0
+            ? `-- km/h (1:${snapshot.config.scaleFactor})`
+            : '';
+
+      ui.bestLap.textContent = formatLapMs(lane.bestLapMs);
+      ui.bestLapCard.classList.toggle('is-session-fastest', lane.isSessionFastestLap);
+      ui.vrBadge.hidden = !lane.isSessionFastestLap;
+
+      const gapInfo = formatGap(lane, snapshot);
+      ui.gap.textContent = gapInfo.text;
+      ui.gap.classList.toggle('is-leader', gapInfo.isLeader);
+
+      ui.card.classList.toggle('is-leader-card', lane.position === 1 && (lane.laps > 0 || isFinished));
+      ui.card.classList.toggle('is-winner-card', isFinished && snapshot.winnerLane === laneId);
+    }
+
+    // Estado de botones principales
+    this.startRaceBtn.disabled = isRunning || isCountdown || isPaused;
+    this.startRaceBtn.textContent = isCountdown
+      ? 'Semáforo en marcha…'
+      : isFinished
+        ? 'Nueva Carrera'
+        : isRace
+          ? 'Iniciar Carrera'
+          : 'Iniciar Práctica';
+
+    this.redFlagBtn.disabled = !isRunning && !isPaused;
+    this.redFlagBtn.textContent = isPaused ? 'Reanudar (Bandera Verde)' : 'Bandera Roja';
+    this.redFlagBtn.classList.toggle('is-paused', isPaused);
+
+    // Bloquear cambio de modo mientras hay carrera activa
+    const lockModeControls = isRunning || isCountdown || isPaused;
+    this.modeRaceBtn.disabled = lockModeControls;
+    this.modePracticeBtn.disabled = lockModeControls;
+  }
+
+  private renderPodium(snapshot: RaceSnapshot): void {
+    const winnerLane = snapshot.winnerLane;
+    if (!winnerLane) {
+      this.podiumSectionEl.hidden = true;
+      return;
+    }
+
+    const first = snapshot.lanes[snapshot.standings[0]];
+    const second = snapshot.lanes[snapshot.standings[1]];
+    const fastestLane = snapshot.sessionFastestLane
+      ? snapshot.lanes[snapshot.sessionFastestLane]
+      : null;
+
+    this.podiumWinnerEl.textContent = `🏆 Gana ${first.name}`;
+
+    const secondGap =
+      second.lapsBehind > 0
+        ? `+${second.lapsBehind} ${second.lapsBehind === 1 ? 'vuelta' : 'vueltas'}`
+        : second.gapToLeaderMs !== null
+          ? `+${(second.gapToLeaderMs / 1000).toFixed(2)} s`
+          : `${second.laps} vtas`;
+
+    this.podiumSummaryEl.innerHTML = `
+      <div class="podium-row podium-first">
+        <span class="podium-rank">1º</span>
+        <strong>${this.escapeHtml(first.name)}</strong>
+        <span>${first.laps} vtas · ${formatTotalMs(first.totalTimeMs)}</span>
+        <span>Mejor: ${formatLapMs(first.bestLapMs)}</span>
+      </div>
+      <div class="podium-row podium-second">
+        <span class="podium-rank">2º</span>
+        <strong>${this.escapeHtml(second.name)}</strong>
+        <span>${secondGap}</span>
+        <span>Mejor: ${formatLapMs(second.bestLapMs)}</span>
+      </div>
+      ${
+        fastestLane && snapshot.sessionFastestLapMs !== null
+          ? `<p class="podium-fastest">Vuelta rápida absoluta: <strong>${this.escapeHtml(fastestLane.name)}</strong> (${formatLapMs(snapshot.sessionFastestLapMs)})</p>`
+          : ''
+      }
+    `;
+
+    this.podiumSectionEl.hidden = false;
+  }
+
+  private renderSessionModeControls(): void {
+    const isRace = this.panelConfig.sessionMode === 'RACE';
+    this.modeRaceBtn.classList.toggle('is-active', isRace);
+    this.modePracticeBtn.classList.toggle('is-active', !isRace);
+    this.lapPresetsContainer.hidden = !isRace;
+
+    const buttons = this.lapPresetsContainer.querySelectorAll<HTMLButtonElement>('[data-lap-preset]');
+    for (const btn of buttons) {
+      const val = Number(btn.dataset.lapPreset);
+      btn.classList.toggle('is-active', val === this.panelConfig.targetLaps);
+    }
+  }
+
+  private renderVoiceButton(): void {
+    const enabled = this.panelConfig.voiceEnabled;
+    this.voiceToggleBtn.textContent = enabled ? 'Voz ON' : 'Voz OFF';
+    this.voiceToggleBtn.setAttribute('aria-pressed', String(enabled));
+    this.voiceToggleBtn.classList.toggle('is-muted', !enabled);
+  }
+
+  private syncSettingsControls(): void {
+    this.inputLane1Name.value = this.panelConfig.laneNames[1];
+    this.inputLane2Name.value = this.panelConfig.laneNames[2];
+    this.inputTargetLaps.value = String(this.panelConfig.targetLaps);
+    this.inputTrackLength.value = String(this.panelConfig.trackLengthMeters);
+    this.toggleSound.checked = this.panelConfig.soundEnabled;
+    this.toggleVoice.checked = this.panelConfig.voiceEnabled;
+    this.syncSensorSlidersFromState();
+  }
+
+  private syncSensorSlidersFromState(): void {
+    this.toggleAutoAdapt.checked = this.sensorConfig.autoAdapt;
+    this.sliderThreshold.value = String(this.sensorConfig.threshold);
+    this.outputThreshold.textContent = String(this.sensorConfig.threshold);
+    this.sliderCooldown.value = String(this.sensorConfig.cooldownMs);
+    this.outputCooldown.textContent = `${this.sensorConfig.cooldownMs} ms (${(this.sensorConfig.cooldownMs / 1000).toFixed(1)} s)`;
+    updateRangeProgressVar(this.sliderThreshold);
+    updateRangeProgressVar(this.sliderCooldown);
+    this.renderMiniThresholdMarks();
+
+    if (this.sourceMode === 'remote') {
+      this.sensorSyncNoteEl.textContent =
+        this.connectionState === 'connected'
+          ? 'Conectado al iPhone: los cambios se aplican y guardan en remoto al instante.'
+          : 'Conecta el sensor iPhone para sincronizar estos parámetros en remoto.';
+    }
+  }
+
+  private renderMiniThresholdMarks(): void {
+    const pct = (this.sensorConfig.threshold / 255) * 100;
+    for (const lane of LANE_IDS) {
+      this.laneUi[lane].signalThreshold.style.left = `${pct.toFixed(2)}%`;
+    }
+  }
+
+  private flashLaneCard(lane: LaneId): void {
+    const ui = this.laneUi[lane];
+    if (ui.flashTimer !== null) {
+      window.clearTimeout(ui.flashTimer);
+    }
+    ui.card.classList.remove('is-flashing');
+    void ui.card.offsetWidth;
+    ui.card.classList.add('is-flashing');
+    ui.flashTimer = window.setTimeout(() => {
+      ui.card.classList.remove('is-flashing');
+      ui.flashTimer = null;
+    }, 360);
+  }
+
+  private getSensorNowMs(): number {
+    if (this.host) {
+      return this.host.getEstimatedSensorNowMs();
+    }
+    return performance.now();
+  }
+
+  private clearF1Lights(): void {
+    for (const light of this.lightEls) {
+      light.classList.remove('is-on');
+    }
+  }
+
+  private cancelCountdownTimers(): void {
+    for (const id of this.countdownTimerIds) {
+      window.clearTimeout(id);
+    }
+    this.countdownTimerIds.length = 0;
+
+    if (this.lightsOutBannerTimerId !== null) {
+      window.clearTimeout(this.lightsOutBannerTimerId);
+      this.lightsOutBannerTimerId = null;
+    }
+  }
+
+  private async acquireWakeLock(): Promise<void> {
+    if (!('wakeLock' in navigator) || typeof navigator.wakeLock?.request !== 'function') {
+      return;
+    }
+    if (this.wakeLockSentinel && !this.wakeLockSentinel.released) {
+      return;
+    }
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (this.destroyed) {
+        await sentinel.release();
+        return;
+      }
+      this.wakeLockSentinel = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (this.wakeLockSentinel === sentinel) {
+          this.wakeLockSentinel = null;
+        }
+      });
+    } catch {
+      // Ignorar si no es soportado
+    }
+  }
+
+  private async releaseWakeLock(): Promise<void> {
+    const sentinel = this.wakeLockSentinel;
+    this.wakeLockSentinel = null;
+    if (sentinel && !sentinel.released) {
+      try {
+        await sentinel.release();
+      } catch {
+        // Ignorar
+      }
+    }
+  }
+
+  private showError(message: string): void {
+    this.errorBannerEl.textContent = message;
+    this.errorBannerEl.hidden = false;
+  }
+
+  private clearError(): void {
+    this.errorBannerEl.textContent = '';
+    this.errorBannerEl.hidden = true;
+  }
+
+  private escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  public destroy(): void {
+    this.destroyed = true;
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.cancelCountdownTimers();
+    if (this.localCalibTimerId !== null) {
+      window.clearTimeout(this.localCalibTimerId);
+      this.localCalibTimerId = null;
+    }
+
+    for (const lane of LANE_IDS) {
+      const timer = this.laneUi[lane].flashTimer;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
+
+    for (const unsub of this.unsubscribes) {
+      unsub();
+    }
+    this.unsubscribes.length = 0;
+
+    this.localRoiOverlay?.destroy();
+    this.sensorPort.stop();
+    this.audio.destroy();
+    void this.releaseWakeLock();
+    this.container.innerHTML = '';
+  }
+}
