@@ -1,3 +1,8 @@
+import {
+  DEFAULT_EMA_ALPHA,
+  DEFAULT_MAX_FRAME_DELTA_FOR_ADAPT,
+  LaneBackgroundModel,
+} from '../core/background-model';
 import { LapFilter } from '../core/lap-filter';
 import {
   LANE_IDS,
@@ -28,15 +33,11 @@ interface PixelRect {
   height: number;
 }
 
-interface LaneBaseline {
-  pixelCount: number;
-  rgb: Float32Array;
-}
-
 interface CalibrationSession {
   framesTarget: number;
   framesCollected: number;
   accumulators: Record<LaneId, Float32Array | null>;
+  lastFrames: Record<LaneId, Float32Array | null>;
   pixelCounts: Record<LaneId, number>;
   resolve: () => void;
   reject: (reason?: unknown) => void;
@@ -54,14 +55,15 @@ export interface OpticalSensorOptions {
   lapFilter: LapFilter;
   rois: LaneRois;
   calibrationFrames?: number;
+  autoAdapt?: boolean;
 }
 
 const DEFAULT_CALIBRATION_FRAMES = 10;
 const FPS_REPORT_INTERVAL_MS = 500;
 
 /**
- * Adaptador óptico que implementa SensorPort usando getUserMedia + Canvas oculto
- * y lectura exclusiva de píxeles dentro de las 2 ROIs configuradas.
+ * Adaptador óptico que implementa SensorPort usando getUserMedia + Canvas oculto,
+ * lectura exclusiva de píxeles dentro de las 2 ROIs y modelo de fondo EMA por carril.
  */
 export class OpticalSensor implements SensorPort {
   private readonly video: VideoWithFrameCallback;
@@ -71,7 +73,7 @@ export class OpticalSensor implements SensorPort {
   private readonly ctx: CanvasRenderingContext2D;
 
   private rois: LaneRois;
-  private baselines: Record<LaneId, LaneBaseline | null> = { 1: null, 2: null };
+  private readonly backgroundModels: Record<LaneId, LaneBackgroundModel>;
   private calibrated = false;
   private calibrationSession: CalibrationSession | null = null;
 
@@ -94,6 +96,20 @@ export class OpticalSensor implements SensorPort {
     this.calibrationFrames = options.calibrationFrames ?? DEFAULT_CALIBRATION_FRAMES;
     this.rois = this.cloneRois(options.rois);
 
+    const autoAdapt = options.autoAdapt ?? true;
+    this.backgroundModels = {
+      1: new LaneBackgroundModel({
+        alpha: DEFAULT_EMA_ALPHA,
+        maxFrameDeltaForAdapt: DEFAULT_MAX_FRAME_DELTA_FOR_ADAPT,
+        autoAdapt,
+      }),
+      2: new LaneBackgroundModel({
+        alpha: DEFAULT_EMA_ALPHA,
+        maxFrameDeltaForAdapt: DEFAULT_MAX_FRAME_DELTA_FOR_ADAPT,
+        autoAdapt,
+      }),
+    };
+
     this.canvas = document.createElement('canvas');
     const context = this.canvas.getContext('2d', { willReadFrequently: true });
     if (!context) {
@@ -108,6 +124,16 @@ export class OpticalSensor implements SensorPort {
 
   public isCalibrated(): boolean {
     return this.calibrated;
+  }
+
+  public isAutoAdaptEnabled(): boolean {
+    return this.backgroundModels[1].isAutoAdaptEnabled();
+  }
+
+  public setAutoAdapt(enabled: boolean): void {
+    for (const lane of LANE_IDS) {
+      this.backgroundModels[lane].setAutoAdapt(enabled);
+    }
   }
 
   public onPass(listener: (event: LanePassEvent) => void): Unsubscribe {
@@ -131,7 +157,10 @@ export class OpticalSensor implements SensorPort {
     };
   }
 
-  public setRois(rois: LaneRois): void {
+  /**
+   * Actualiza las ROIs normalizadas. Devuelve true si al menos una caja cambió.
+   */
+  public setRois(rois: LaneRois): boolean {
     const prev = this.rois;
     const next = this.cloneRois(rois);
     this.rois = next;
@@ -139,7 +168,7 @@ export class OpticalSensor implements SensorPort {
     let anyChanged = false;
     for (const lane of LANE_IDS) {
       if (!this.areRoisEqual(prev[lane], next[lane])) {
-        this.baselines[lane] = null;
+        this.backgroundModels[lane].reset();
         anyChanged = true;
       }
     }
@@ -153,6 +182,8 @@ export class OpticalSensor implements SensorPort {
         this.emitMetrics(this.lastReportedFps);
       }
     }
+
+    return anyChanged;
   }
 
   public async start(): Promise<void> {
@@ -184,7 +215,7 @@ export class OpticalSensor implements SensorPort {
     }
 
     this.syncCanvasSize();
-    this.baselines = { 1: null, 2: null };
+    this.resetBackgroundModels();
     this.calibrated = false;
     this.running = true;
     this.fpsWindowStartMs = performance.now();
@@ -210,7 +241,7 @@ export class OpticalSensor implements SensorPort {
     }
 
     this.cleanupStream();
-    this.baselines = { 1: null, 2: null };
+    this.resetBackgroundModels();
     this.calibrated = false;
     this.lastReportedFps = 0;
     this.framesInWindow = 0;
@@ -241,11 +272,18 @@ export class OpticalSensor implements SensorPort {
         framesTarget: this.calibrationFrames,
         framesCollected: 0,
         accumulators: { 1: null, 2: null },
+        lastFrames: { 1: null, 2: null },
         pixelCounts: { 1: 0, 2: 0 },
         resolve,
         reject,
       };
     });
+  }
+
+  private resetBackgroundModels(): void {
+    for (const lane of LANE_IDS) {
+      this.backgroundModels[lane].reset();
+    }
   }
 
   private async acquireCameraStream(): Promise<MediaStream> {
@@ -374,7 +412,7 @@ export class OpticalSensor implements SensorPort {
 
     if (this.canvas.width !== videoWidth || this.canvas.height !== videoHeight) {
       this.syncCanvasSize();
-      this.baselines = { 1: null, 2: null };
+      this.resetBackgroundModels();
       this.calibrated = false;
       if (this.calibrationSession) {
         this.resetCalibrationBuffers(this.calibrationSession);
@@ -403,11 +441,12 @@ export class OpticalSensor implements SensorPort {
         continue;
       }
 
-      const baseline = this.baselines[lane];
-      if (!baseline || baseline.pixelCount !== pixelCount) {
-        // Sin calibrar todavía: usamos el primer fotograma como baseline temporal
-        this.baselines[lane] = this.createBaselineFromRgba(pixels, pixelCount);
+      const evaluation = this.backgroundModels[lane].evaluate(pixels, pixelCount);
+
+      if (evaluation.initializedBaseline) {
+        // Sin calibrar todavía (o tras mover ROI): usamos baseline temporal y desbloqueamos histéresis
         this.calibrated = false;
+        this.lapFilter.processSample(lane, 0, timestampMs);
         this.emitSignal({
           lane,
           value: 0,
@@ -417,7 +456,7 @@ export class OpticalSensor implements SensorPort {
         continue;
       }
 
-      const delta = this.computeMeanAbsRgbDelta(pixels, baseline.rgb, pixelCount);
+      const delta = evaluation.baselineDelta;
       this.emitSignal({
         lane,
         value: delta,
@@ -436,7 +475,7 @@ export class OpticalSensor implements SensorPort {
     if (activeCalibration) {
       activeCalibration.framesCollected += 1;
       if (activeCalibration.framesCollected >= activeCalibration.framesTarget) {
-        this.finalizeCalibration(activeCalibration);
+        this.finalizeCalibration(activeCalibration, timestampMs);
       }
     }
 
@@ -451,28 +490,40 @@ export class OpticalSensor implements SensorPort {
   ): void {
     const rgbLength = pixelCount * 3;
     let acc = session.accumulators[lane];
+    let lastFrame = session.lastFrames[lane];
 
-    if (!acc || acc.length !== rgbLength) {
+    if (!acc || !lastFrame || acc.length !== rgbLength) {
       // Si cambió la resolución o ROI a mitad de calibración, reiniciamos la serie
       if (session.framesCollected > 0) {
         this.resetCalibrationBuffers(session);
       }
       acc = new Float32Array(rgbLength);
+      lastFrame = new Float32Array(rgbLength);
       session.accumulators[lane] = acc;
+      session.lastFrames[lane] = lastFrame;
       session.pixelCounts[lane] = pixelCount;
     }
 
-    for (let i = 0, b = 0; i < rgba.length; i += 4, b += 3) {
-      acc[b] += rgba[i];
-      acc[b + 1] += rgba[i + 1];
-      acc[b + 2] += rgba[i + 2];
+    for (let i = 0, b = 0; b < rgbLength; i += 4, b += 3) {
+      const r = rgba[i];
+      const g = rgba[i + 1];
+      const bl = rgba[i + 2];
+
+      acc[b] += r;
+      acc[b + 1] += g;
+      acc[b + 2] += bl;
+
+      lastFrame[b] = r;
+      lastFrame[b + 1] = g;
+      lastFrame[b + 2] = bl;
     }
   }
 
-  private finalizeCalibration(session: CalibrationSession): void {
+  private finalizeCalibration(session: CalibrationSession, timestampMs: number): void {
     const count = session.framesCollected;
     for (const lane of LANE_IDS) {
       const acc = session.accumulators[lane];
+      const lastFrame = session.lastFrames[lane];
       const pixelCount = session.pixelCounts[lane];
       if (!acc || pixelCount <= 0) {
         continue;
@@ -481,10 +532,9 @@ export class OpticalSensor implements SensorPort {
       for (let i = 0; i < acc.length; i += 1) {
         averaged[i] = acc[i] / count;
       }
-      this.baselines[lane] = {
-        pixelCount,
-        rgb: averaged,
-      };
+      this.backgroundModels[lane].setBaseline(averaged, pixelCount, lastFrame ?? undefined);
+      // Desbloquea la histéresis del carril si había quedado enganchada antes de calibrar
+      this.lapFilter.processSample(lane, 0, timestampMs);
     }
 
     this.calibrationSession = null;
@@ -496,41 +546,8 @@ export class OpticalSensor implements SensorPort {
   private resetCalibrationBuffers(session: CalibrationSession): void {
     session.framesCollected = 0;
     session.accumulators = { 1: null, 2: null };
+    session.lastFrames = { 1: null, 2: null };
     session.pixelCounts = { 1: 0, 2: 0 };
-  }
-
-  private createBaselineFromRgba(rgba: Uint8ClampedArray, pixelCount: number): LaneBaseline {
-    const rgb = new Float32Array(pixelCount * 3);
-    for (let i = 0, b = 0; i < rgba.length; i += 4, b += 3) {
-      rgb[b] = rgba[i];
-      rgb[b + 1] = rgba[i + 1];
-      rgb[b + 2] = rgba[i + 2];
-    }
-    return { pixelCount, rgb };
-  }
-
-  /**
-   * delta = sum(|R-R0| + |G-G0| + |B-B0|) / (3 * numPixels)
-   * Rango normalizado: 0..255.
-   */
-  private computeMeanAbsRgbDelta(
-    rgba: Uint8ClampedArray,
-    baselineRgb: Float32Array,
-    pixelCount: number
-  ): number {
-    if (pixelCount <= 0) {
-      return 0;
-    }
-
-    let diffSum = 0;
-    for (let i = 0, b = 0; i < rgba.length; i += 4, b += 3) {
-      diffSum +=
-        Math.abs(rgba[i] - baselineRgb[b]) +
-        Math.abs(rgba[i + 1] - baselineRgb[b + 1]) +
-        Math.abs(rgba[i + 2] - baselineRgb[b + 2]);
-    }
-
-    return diffSum / (3 * pixelCount);
   }
 
   private syncCanvasSize(): void {

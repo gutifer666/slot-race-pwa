@@ -73,9 +73,14 @@
                 <span class="lane-dot" aria-hidden="true"></span>
                 <h2>Carril 1</h2>
               </div>
-              <span class="signal-readout">
-                Señal: <strong id="lane-1-signal">0</strong><span class="signal-max">/255</span>
-              </span>
+              <div class="lane-metrics">
+                <span class="signal-readout">
+                  Señal: <strong id="lane-1-signal">0</strong><span class="signal-max">/255</span>
+                </span>
+                <span class="peak-badge">
+                  Pico: <strong id="lane-1-peak">0</strong>
+                </span>
+              </div>
             </div>
 
             <div class="meter-track" role="meter" aria-label="Señal óptica Carril 1" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" id="lane-1-meter">
@@ -101,9 +106,14 @@
                 <span class="lane-dot" aria-hidden="true"></span>
                 <h2>Carril 2</h2>
               </div>
-              <span class="signal-readout">
-                Señal: <strong id="lane-2-signal">0</strong><span class="signal-max">/255</span>
-              </span>
+              <div class="lane-metrics">
+                <span class="signal-readout">
+                  Señal: <strong id="lane-2-signal">0</strong><span class="signal-max">/255</span>
+                </span>
+                <span class="peak-badge">
+                  Pico: <strong id="lane-2-peak">0</strong>
+                </span>
+              </div>
             </div>
 
             <div class="meter-track" role="meter" aria-label="Señal óptica Carril 2" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" id="lane-2-meter">
@@ -125,6 +135,20 @@
         </div>
 
         <div class="controls-panel">
+          <label class="toggle-row" for="toggle-auto-adapt">
+            <span class="toggle-copy">
+              <span class="toggle-title">Adaptación automática de luz</span>
+              <span class="toggle-hint">Absorbe autoexposición y sombras lentas</span>
+            </span>
+            <input
+              id="toggle-auto-adapt"
+              class="toggle-switch"
+              type="checkbox"
+              role="switch"
+              checked
+            />
+          </label>
+
           <div class="slider-group">
             <div class="slider-header">
               <label for="slider-threshold">Umbral (Threshold)</label>

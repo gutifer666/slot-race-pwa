@@ -18,6 +18,7 @@ import { RoiOverlay } from './ui/roi-overlay';
 interface PersistedConfig {
   threshold: number;
   cooldownMs: number;
+  autoAdaptLight: boolean;
   rois: LaneRois;
 }
 
@@ -26,10 +27,13 @@ const THRESHOLD_MIN = 5;
 const THRESHOLD_MAX = 150;
 const COOLDOWN_MIN_MS = 500;
 const COOLDOWN_MAX_MS = 10000;
+const CALIBRATION_COUNTDOWN_SECONDS = 3;
+const AUTO_RECALIBRATE_DELAY_MS = 1500;
 
 const DEFAULT_CONFIG: PersistedConfig = {
   threshold: 30,
   cooldownMs: 2500,
+  autoAdaptLight: true,
   rois: {
     1: { x: 0.2, y: 0.38, width: 0.2, height: 0.24 },
     2: { x: 0.6, y: 0.38, width: 0.2, height: 0.24 },
@@ -75,6 +79,10 @@ function loadConfig(): PersistedConfig {
           DEFAULT_CONFIG.cooldownMs
         )
       ),
+      autoAdaptLight:
+        typeof parsed.autoAdaptLight === 'boolean'
+          ? parsed.autoAdaptLight
+          : DEFAULT_CONFIG.autoAdaptLight,
       rois: {
         1: sanitizeRoi(rawRois?.[1], DEFAULT_CONFIG.rois[1]),
         2: sanitizeRoi(rawRois?.[2], DEFAULT_CONFIG.rois[2]),
@@ -127,6 +135,8 @@ function formatErrorMessage(error: unknown): string {
   return 'No se pudo iniciar la cámara. Verifica los permisos y que accedes mediante HTTPS.';
 }
 
+type CalibrationPillVariant = 'idle' | 'warning' | 'calibrating' | 'calibrated';
+
 class SlotTimerApp {
   private config: PersistedConfig;
   private readonly lapFilter: LapFilter;
@@ -148,6 +158,7 @@ class SlotTimerApp {
   private readonly resetBtn = getRequiredElement<HTMLButtonElement>('btn-reset');
   private readonly testSoundBtn = getRequiredElement<HTMLButtonElement>('btn-test-sound');
 
+  private readonly autoAdaptToggle = getRequiredElement<HTMLInputElement>('toggle-auto-adapt');
   private readonly thresholdSlider = getRequiredElement<HTMLInputElement>('slider-threshold');
   private readonly thresholdOutput = getRequiredElement<HTMLOutputElement>('threshold-value');
   private readonly hysteresisOutput = getRequiredElement<HTMLSpanElement>('hysteresis-value');
@@ -162,15 +173,22 @@ class SlotTimerApp {
       bar: HTMLElement;
       thresholdMark: HTMLElement;
       signalText: HTMLElement;
+      peakText: HTMLElement;
       lapsText: HTMLElement;
       lapTimeText: HTMLElement;
       flashTimer: number | null;
     }
   >;
 
+  private lanePeaks: Record<LaneId, number> = { 1: 0, 2: 0 };
+
   private isStarting = false;
   private isCalibrating = false;
-  private calibrateFeedbackTimer: number | null = null;
+  private calibrationSequenceId = 0;
+  private countdownTimerId: number | null = null;
+  private autoRecalibrateTimerId: number | null = null;
+  private calibrateFeedbackTimerId: number | null = null;
+  private roiMovedDuringDrag = false;
   private wakeLockSentinel: WakeLockSentinel | null = null;
 
   constructor() {
@@ -192,6 +210,7 @@ class SlotTimerApp {
       videoElement: this.videoEl,
       lapFilter: this.lapFilter,
       rois: this.config.rois,
+      autoAdapt: this.config.autoAdaptLight,
     });
 
     this.roiOverlay = new RoiOverlay({
@@ -200,11 +219,19 @@ class SlotTimerApp {
       initialRois: this.config.rois,
       onChange: (rois) => {
         this.config.rois = rois;
-        this.sensor.setRois(rois);
+        const changed = this.sensor.setRois(rois);
+        if (changed) {
+          this.roiMovedDuringDrag = true;
+          this.handleRoiInvalidated();
+        }
       },
       onCommit: (rois) => {
         this.config.rois = rois;
         saveConfig(this.config);
+        if (this.roiMovedDuringDrag) {
+          this.roiMovedDuringDrag = false;
+          this.scheduleAutoRecalibration();
+        }
       },
     });
 
@@ -220,6 +247,7 @@ class SlotTimerApp {
       bar: getRequiredElement<HTMLElement>(`lane-${lane}-bar`),
       thresholdMark: getRequiredElement<HTMLElement>(`lane-${lane}-threshold`),
       signalText: getRequiredElement<HTMLElement>(`lane-${lane}-signal`),
+      peakText: getRequiredElement<HTMLElement>(`lane-${lane}-peak`),
       lapsText: getRequiredElement<HTMLElement>(`lane-${lane}-laps`),
       lapTimeText: getRequiredElement<HTMLElement>(`lane-${lane}-lap-time`),
       flashTimer: null as number | null,
@@ -227,6 +255,7 @@ class SlotTimerApp {
   }
 
   private syncControlsFromConfig(): void {
+    this.autoAdaptToggle.checked = this.config.autoAdaptLight;
     this.thresholdSlider.value = String(this.config.threshold);
     this.cooldownSlider.value = String(this.config.cooldownMs);
 
@@ -264,7 +293,7 @@ class SlotTimerApp {
 
     this.calibrateBtn.addEventListener('click', () => {
       this.beepEngine.unlock();
-      void this.runCalibration();
+      void this.runCalibrationWithCountdown();
     });
 
     this.resetBtn.addEventListener('click', () => {
@@ -273,6 +302,13 @@ class SlotTimerApp {
 
     this.testSoundBtn.addEventListener('click', () => {
       this.beepEngine.playTestSequence();
+    });
+
+    this.autoAdaptToggle.addEventListener('change', () => {
+      const enabled = this.autoAdaptToggle.checked;
+      this.config.autoAdaptLight = enabled;
+      this.sensor.setAutoAdapt(enabled);
+      saveConfig(this.config);
     });
 
     this.thresholdSlider.addEventListener('input', () => {
@@ -335,13 +371,15 @@ class SlotTimerApp {
       this.toggleBtn.textContent = 'Detener';
       this.toggleBtn.classList.add('is-running');
       this.calibrateBtn.disabled = false;
-      this.updateCalibrationPill('uncalibrated');
+      this.calibrateBtn.classList.add('needs-recalibration');
+      this.setCalibrationPill('warning', 'Falta calibrar (baseline temporal)');
     } catch (error) {
       this.showError(formatErrorMessage(error));
       this.toggleBtn.textContent = 'Iniciar Sensor';
       this.toggleBtn.classList.remove('is-running');
       this.calibrateBtn.disabled = true;
-      this.updateCalibrationPill('idle');
+      this.calibrateBtn.classList.remove('needs-recalibration');
+      this.setCalibrationPill('idle', 'Sensor detenido');
       await this.releaseWakeLock();
     } finally {
       this.toggleBtn.disabled = false;
@@ -350,54 +388,150 @@ class SlotTimerApp {
   }
 
   private stopSensor(): void {
+    this.cancelPendingCalibrationWork();
     this.sensor.stop();
-    this.isCalibrating = false;
-    this.clearCalibrateFeedbackTimer();
 
     this.placeholderEl.hidden = false;
     this.toggleBtn.textContent = 'Iniciar Sensor';
     this.toggleBtn.classList.remove('is-running');
     this.calibrateBtn.disabled = true;
     this.calibrateBtn.textContent = 'Calibrar Pista Vacía';
-    this.calibrateBtn.classList.remove('is-success');
+    this.calibrateBtn.classList.remove('is-success', 'needs-recalibration');
 
-    this.updateCalibrationPill('idle');
+    this.setCalibrationPill('idle', 'Sensor detenido');
     this.resetSignalMeters();
     void this.releaseWakeLock();
   }
 
-  private async runCalibration(): Promise<void> {
+  /**
+   * Cuenta atrás de 3 segundos ("Calibrando en 3... 2... 1...") para retirar
+   * la mano del teléfono antes de capturar los 10 frames de baseline.
+   */
+  private async runCalibrationWithCountdown(): Promise<void> {
     if (!this.sensor.isRunning() || this.isCalibrating) {
       return;
     }
 
+    this.cancelPendingCalibrationWork();
+    const sequenceId = ++this.calibrationSequenceId;
     this.isCalibrating = true;
-    this.clearCalibrateFeedbackTimer();
     this.calibrateBtn.disabled = true;
+    this.calibrateBtn.classList.remove('is-success', 'needs-recalibration');
+
+    for (let secondsLeft = CALIBRATION_COUNTDOWN_SECONDS; secondsLeft >= 1; secondsLeft -= 1) {
+      if (sequenceId !== this.calibrationSequenceId || !this.sensor.isRunning()) {
+        return;
+      }
+      const message = `Calibrando en ${secondsLeft}...`;
+      this.calibrateBtn.textContent = message;
+      this.setCalibrationPill('calibrating', message);
+
+      const completedWait = await this.waitForCountdownStep(1000, sequenceId);
+      if (!completedWait || !this.sensor.isRunning()) {
+        return;
+      }
+    }
+
+    await this.captureBaselineFrames(sequenceId);
+  }
+
+  private waitForCountdownStep(durationMs: number, sequenceId: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      this.countdownTimerId = window.setTimeout(() => {
+        this.countdownTimerId = null;
+        resolve(sequenceId === this.calibrationSequenceId);
+      }, durationMs);
+    });
+  }
+
+  private handleRoiInvalidated(): void {
+    this.cancelPendingCalibrationWork();
+    if (!this.sensor.isRunning()) {
+      return;
+    }
+    this.calibrateBtn.disabled = false;
+    this.calibrateBtn.textContent = 'Calibrar Pista Vacía';
     this.calibrateBtn.classList.remove('is-success');
-    this.calibrateBtn.textContent = 'Calibrando...';
-    this.updateCalibrationPill('calibrating');
+    this.calibrateBtn.classList.add('needs-recalibration');
+    this.setCalibrationPill('warning', 'ROI movida · Requiere calibración');
+  }
+
+  private scheduleAutoRecalibration(): void {
+    if (!this.sensor.isRunning()) {
+      return;
+    }
+
+    this.clearAutoRecalibrateTimer();
+    this.setCalibrationPill('warning', 'ROI ajustada · Recalibrando en 1,5 s...');
+    this.calibrateBtn.classList.add('needs-recalibration');
+
+    const sequenceId = ++this.calibrationSequenceId;
+    this.autoRecalibrateTimerId = window.setTimeout(() => {
+      this.autoRecalibrateTimerId = null;
+      if (sequenceId !== this.calibrationSequenceId || !this.sensor.isRunning()) {
+        return;
+      }
+      void this.captureBaselineFrames(sequenceId);
+    }, AUTO_RECALIBRATE_DELAY_MS);
+  }
+
+  private async captureBaselineFrames(sequenceId: number): Promise<void> {
+    if (!this.sensor.isRunning() || sequenceId !== this.calibrationSequenceId) {
+      return;
+    }
+
+    this.isCalibrating = true;
+    this.calibrateBtn.disabled = true;
+    this.calibrateBtn.classList.remove('is-success', 'needs-recalibration');
+    this.calibrateBtn.textContent = 'Capturando...';
+    this.setCalibrationPill('calibrating', 'Capturando pista vacía...');
 
     try {
       await this.sensor.calibrate();
+      if (sequenceId !== this.calibrationSequenceId || !this.sensor.isRunning()) {
+        return;
+      }
+
       this.beepEngine.playCalibrationDone();
-      this.updateCalibrationPill('calibrated');
+      this.setCalibrationPill('calibrated', 'Pista calibrada');
       this.calibrateBtn.textContent = 'Calibrado ✓';
       this.calibrateBtn.classList.add('is-success');
 
-      this.calibrateFeedbackTimer = window.setTimeout(() => {
+      this.calibrateFeedbackTimerId = window.setTimeout(() => {
         this.calibrateBtn.textContent = 'Calibrar Pista Vacía';
         this.calibrateBtn.classList.remove('is-success');
-        this.calibrateFeedbackTimer = null;
+        this.calibrateFeedbackTimerId = null;
       }, 1800);
     } catch {
-      if (this.sensor.isRunning()) {
-        this.updateCalibrationPill('uncalibrated');
+      if (sequenceId === this.calibrationSequenceId && this.sensor.isRunning()) {
+        this.setCalibrationPill('warning', 'Falta calibrar (baseline temporal)');
         this.calibrateBtn.textContent = 'Calibrar Pista Vacía';
+        this.calibrateBtn.classList.add('needs-recalibration');
       }
     } finally {
-      this.isCalibrating = false;
-      this.calibrateBtn.disabled = !this.sensor.isRunning();
+      if (sequenceId === this.calibrationSequenceId) {
+        this.isCalibrating = false;
+        this.calibrateBtn.disabled = !this.sensor.isRunning();
+      }
+    }
+  }
+
+  private cancelPendingCalibrationWork(): void {
+    this.calibrationSequenceId += 1;
+    this.isCalibrating = false;
+
+    if (this.countdownTimerId !== null) {
+      window.clearTimeout(this.countdownTimerId);
+      this.countdownTimerId = null;
+    }
+    this.clearAutoRecalibrateTimer();
+    this.clearCalibrateFeedbackTimer();
+  }
+
+  private clearAutoRecalibrateTimer(): void {
+    if (this.autoRecalibrateTimerId !== null) {
+      window.clearTimeout(this.autoRecalibrateTimerId);
+      this.autoRecalibrateTimerId = null;
     }
   }
 
@@ -410,6 +544,11 @@ class SlotTimerApp {
     ui.bar.style.transform = `scaleX(${ratio.toFixed(4)})`;
     ui.signalText.textContent = String(rounded);
     ui.meter.setAttribute('aria-valuenow', String(rounded));
+
+    if (!this.isCalibrating && clamped > this.lanePeaks[reading.lane]) {
+      this.lanePeaks[reading.lane] = clamped;
+      ui.peakText.textContent = String(Math.round(clamped));
+    }
   }
 
   private handleLanePass(event: LanePassEvent): void {
@@ -444,17 +583,25 @@ class SlotTimerApp {
     this.metricsBadgeEl.textContent = `${metrics.fps} FPS · ${metrics.width}×${metrics.height}`;
     this.metricsBadgeEl.classList.add('is-live');
 
-    if (!this.isCalibrating) {
-      this.updateCalibrationPill(metrics.isCalibrated ? 'calibrated' : 'uncalibrated');
+    if (!this.isCalibrating && this.autoRecalibrateTimerId === null) {
+      if (metrics.isCalibrated) {
+        this.setCalibrationPill('calibrated', 'Pista calibrada');
+        this.calibrateBtn.classList.remove('needs-recalibration');
+      } else {
+        this.setCalibrationPill('warning', 'Falta calibrar (baseline temporal)');
+        this.calibrateBtn.classList.add('needs-recalibration');
+      }
     }
   }
 
   private resetCounters(): void {
     this.lapFilter.reset();
+    this.lanePeaks = { 1: 0, 2: 0 };
     for (const lane of LANE_IDS) {
       const ui = this.laneUi[lane];
       ui.lapsText.textContent = '0';
       ui.lapTimeText.textContent = '--.-- s';
+      ui.peakText.textContent = '0';
     }
   }
 
@@ -483,28 +630,9 @@ class SlotTimerApp {
     this.cooldownOutput.textContent = `${ms} ms (${(ms / 1000).toFixed(1)} s)`;
   }
 
-  private updateCalibrationPill(
-    state: 'idle' | 'uncalibrated' | 'calibrating' | 'calibrated'
-  ): void {
-    this.calibrationPillEl.className = 'pill';
-    switch (state) {
-      case 'idle':
-        this.calibrationPillEl.classList.add('pill-idle');
-        this.calibrationPillEl.textContent = 'Sensor detenido';
-        break;
-      case 'uncalibrated':
-        this.calibrationPillEl.classList.add('pill-warning');
-        this.calibrationPillEl.textContent = 'Falta calibrar (baseline temporal)';
-        break;
-      case 'calibrating':
-        this.calibrationPillEl.classList.add('pill-calibrating');
-        this.calibrationPillEl.textContent = 'Calibrando pista vacía...';
-        break;
-      case 'calibrated':
-        this.calibrationPillEl.classList.add('pill-calibrated');
-        this.calibrationPillEl.textContent = 'Pista calibrada';
-        break;
-    }
+  private setCalibrationPill(variant: CalibrationPillVariant, text: string): void {
+    this.calibrationPillEl.className = `pill pill-${variant}`;
+    this.calibrationPillEl.textContent = text;
   }
 
   private async acquireWakeLock(): Promise<void> {
@@ -545,9 +673,9 @@ class SlotTimerApp {
   }
 
   private clearCalibrateFeedbackTimer(): void {
-    if (this.calibrateFeedbackTimer !== null) {
-      window.clearTimeout(this.calibrateFeedbackTimer);
-      this.calibrateFeedbackTimer = null;
+    if (this.calibrateFeedbackTimerId !== null) {
+      window.clearTimeout(this.calibrateFeedbackTimerId);
+      this.calibrateFeedbackTimerId = null;
     }
   }
 
