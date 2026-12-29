@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0f17" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>SlotTimer 1:43 · Sensor Óptico</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+  </head>
+  <body>
+    <header class="top-bar">
+      <div class="brand">
+        <img src="/icon.svg" alt="" class="brand-icon" width="28" height="28" />
+        <div class="brand-text">
+          <h1>SlotTimer 1:43</h1>
+          <span class="brand-subtitle">PoC Óptica · 2 Carriles</span>
+        </div>
+      </div>
+
+      <div class="status-badges">
+        <span id="metrics-badge" class="badge badge-metrics" aria-live="polite">
+          En espera · Sin cámara
+        </span>
+      </div>
+    </header>
+
+    <main class="app-shell">
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+      <section class="camera-section" aria-label="Vista de cámara y zonas de detección">
+        <div class="camera-stage" id="camera-stage">
+          <video id="camera-video" playsinline muted autoplay></video>
+          <div id="roi-overlay" class="roi-overlay"></div>
+
+          <div id="camera-placeholder" class="camera-placeholder">
+            <p class="placeholder-title">Cámara detenida</p>
+            <p class="placeholder-hint">
+              Pulsa <strong>Iniciar Sensor</strong> y arrastra las cajas <strong>C1</strong> y
+              <strong>C2</strong> sobre los dos carriles.
+            </p>
+          </div>
+
+          <div class="stage-hud">
+            <span id="calibration-pill" class="pill pill-idle" aria-live="polite">
+              Sensor detenido
+            </span>
+            <span id="wakelock-pill" class="pill pill-wakelock" hidden>
+              Pantalla activa
+            </span>
+          </div>
+        </div>
+
+        <div class="primary-actions">
+          <button id="btn-toggle-sensor" type="button" class="btn btn-primary">
+            Iniciar Sensor
+          </button>
+          <button id="btn-calibrate" type="button" class="btn btn-secondary" disabled>
+            Calibrar Pista Vacía
+          </button>
+        </div>
+      </section>
+
+      <section class="telemetry-section" aria-label="Telemetría en tiempo real">
+        <div class="lanes-grid">
+          <article id="lane-card-1" class="lane-card lane-1" data-lane="1">
+            <div class="lane-header">
+              <div class="lane-title">
+                <span class="lane-dot" aria-hidden="true"></span>
+                <h2>Carril 1</h2>
+              </div>
+              <span class="signal-readout">
+                Señal: <strong id="lane-1-signal">0</strong><span class="signal-max">/255</span>
+              </span>
+            </div>
+
+            <div class="meter-track" role="meter" aria-label="Señal óptica Carril 1" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" id="lane-1-meter">
+              <div id="lane-1-bar" class="meter-fill"></div>
+              <div id="lane-1-threshold" class="meter-threshold" aria-hidden="true"></div>
+            </div>
+
+            <div class="lane-stats">
+              <div class="stat">
+                <span class="stat-label">Vueltas</span>
+                <span id="lane-1-laps" class="stat-value">0</span>
+              </div>
+              <div class="stat stat-align-end">
+                <span class="stat-label">Última vuelta</span>
+                <span id="lane-1-lap-time" class="stat-value stat-time">--.-- s</span>
+              </div>
+            </div>
+          </article>
+
+          <article id="lane-card-2" class="lane-card lane-2" data-lane="2">
+            <div class="lane-header">
+              <div class="lane-title">
+                <span class="lane-dot" aria-hidden="true"></span>
+                <h2>Carril 2</h2>
+              </div>
+              <span class="signal-readout">
+                Señal: <strong id="lane-2-signal">0</strong><span class="signal-max">/255</span>
+              </span>
+            </div>
+
+            <div class="meter-track" role="meter" aria-label="Señal óptica Carril 2" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" id="lane-2-meter">
+              <div id="lane-2-bar" class="meter-fill"></div>
+              <div id="lane-2-threshold" class="meter-threshold" aria-hidden="true"></div>
+            </div>
+
+            <div class="lane-stats">
+              <div class="stat">
+                <span class="stat-label">Vueltas</span>
+                <span id="lane-2-laps" class="stat-value">0</span>
+              </div>
+              <div class="stat stat-align-end">
+                <span class="stat-label">Última vuelta</span>
+                <span id="lane-2-lap-time" class="stat-value stat-time">--.-- s</span>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div class="controls-panel">
+          <div class="slider-group">
+            <div class="slider-header">
+              <label for="slider-threshold">Umbral (Threshold)</label>
+              <output id="threshold-value" for="slider-threshold">30</output>
+            </div>
+            <input
+              id="slider-threshold"
+              type="range"
+              min="5"
+              max="150"
+              step="1"
+              value="30"
+            />
+            <div class="slider-scale" aria-hidden="true">
+              <span>5</span>
+              <span>Histéresis: <span id="hysteresis-value">21</span></span>
+              <span>150</span>
+            </div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <label for="slider-cooldown">Tiempo mínimo de vuelta (Cooldown)</label>
+              <output id="cooldown-value" for="slider-cooldown">2500 ms (2.5 s)</output>
+            </div>
+            <input
+              id="slider-cooldown"
+              type="range"
+              min="500"
+              max="10000"
+              step="100"
+              value="2500"
+            />
+            <div class="slider-scale" aria-hidden="true">
+              <span>0.5 s</span>
+              <span>10.0 s</span>
+            </div>
+          </div>
+
+          <div class="utility-actions">
+            <button id="btn-reset" type="button" class="btn btn-ghost">
+              Reiniciar contadores
+            </button>
+            <button id="btn-test-sound" type="button" class="btn btn-ghost">
+              Probar sonido
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
