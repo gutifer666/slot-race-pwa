@@ -72,6 +72,7 @@ export class WebRtcPanelHost implements SensorPort {
   private readonly passListeners = new Set<(event: LanePassEvent) => void>();
   private readonly pitEnterListeners = new Set<(event: PitEvent) => void>();
   private readonly pitExitListeners = new Set<(event: PitEvent) => void>();
+  private readonly pitTelemetryListeners = new Set<(inPit: Record<LaneId, boolean>) => void>();
   private readonly signalListeners = new Set<(reading: LaneSignalReading) => void>();
   private readonly metricsListeners = new Set<(metrics: SensorMetrics) => void>();
   private readonly connectionListeners = new Set<(state: SensorConnectionState) => void>();
@@ -146,6 +147,17 @@ export class WebRtcPanelHost implements SensorPort {
     return () => {
       this.pitExitListeners.delete(callback);
     };
+  }
+
+  public onPitTelemetry(listener: (inPit: Record<LaneId, boolean>) => void): Unsubscribe {
+    this.pitTelemetryListeners.add(listener);
+    return () => {
+      this.pitTelemetryListeners.delete(listener);
+    };
+  }
+
+  public getLaneInPit(lane: LaneId): boolean {
+    return this.laneInPit[lane];
   }
 
   public onSignal(listener: (reading: LaneSignalReading) => void): Unsubscribe {
@@ -493,8 +505,26 @@ export class WebRtcPanelHost implements SensorPort {
           }
         }
 
-        this.laneInPit[1] = msg.inPit1;
-        this.laneInPit[2] = msg.inPit2;
+        // Reconciliación ligera de estado de boxes frente a paquetes perdidos o coches ya detenidos
+        const reportedPit: Record<LaneId, boolean> = {
+          1: msg.inPit1,
+          2: msg.inPit2,
+        };
+        for (const lane of LANE_IDS) {
+          const prevInPit = this.laneInPit[lane];
+          const nextInPit = reportedPit[lane];
+          if (nextInPit !== prevInPit) {
+            this.laneInPit[lane] = nextInPit;
+            const pitEvent: PitEvent = { lane, timestampMs: receivedAtMs };
+            const targets = nextInPit ? this.pitEnterListeners : this.pitExitListeners;
+            for (const listener of targets) {
+              listener(pitEvent);
+            }
+          }
+        }
+        for (const listener of this.pitTelemetryListeners) {
+          listener({ 1: msg.inPit1, 2: msg.inPit2 });
+        }
 
         this.latestConfig = {
           threshold: msg.threshold,

@@ -277,15 +277,17 @@ export class RaceEngine {
   /**
    * Da la salida (`IDLE` o `COUNTDOWN` -> `RUNNING`) guardando la marca temporal
    * de inicio en el dominio temporal del sensor.
+   * El parámetro opcional `hostNowMs` inicializa el reloj local de combustible (iPad)
+   * de forma completamente aislada del reloj del sensor.
    */
-  public startRace(startTimestampMs: number): boolean {
+  public startRace(startTimestampMs: number, hostNowMs?: number): boolean {
     if (this.status !== 'IDLE' && this.status !== 'COUNTDOWN') {
       return false;
     }
     if (!Number.isFinite(startTimestampMs)) {
       return false;
     }
-    this.clearSessionMetrics(startTimestampMs);
+    this.clearSessionMetrics(hostNowMs);
     this.startTimestampMs = startTimestampMs;
     this.status = 'RUNNING';
     return true;
@@ -293,16 +295,18 @@ export class RaceEngine {
 
   /**
    * Activa Bandera Roja (`RUNNING` -> `PAUSED`) registrando el instante de pausa
-   * y congelando el repostaje a partir de ese instante.
+   * y congelando el repostaje a partir de ese instante (en reloj local `hostNowMs`).
    */
-  public pause(timestampMs: number): boolean {
+  public pause(timestampMs: number, hostNowMs?: number): boolean {
     if (this.status !== 'RUNNING' || !Number.isFinite(timestampMs)) {
       return false;
     }
-    if (this.isFuelActive()) {
-      this.fuelModel.tick(timestampMs, 'RUNNING');
+    if (hostNowMs !== undefined && Number.isFinite(hostNowMs)) {
+      if (this.isFuelActive()) {
+        this.fuelModel.tick(hostNowMs, 'RUNNING');
+      }
+      this.fuelModel.syncClock(hostNowMs);
     }
-    this.fuelModel.syncClock(timestampMs);
     this.pauseStartedAtMs = timestampMs;
     this.status = 'PAUSED';
     return true;
@@ -310,10 +314,10 @@ export class RaceEngine {
 
   /**
    * Reanuda tras Bandera Roja (`PAUSED` -> `RUNNING`), descontando la duración
-   * de la pausa de la vuelta en curso y sincronizando el reloj de combustible
-   * para no regalar repostaje durante la pausa.
+   * de la pausa de la vuelta en curso y sincronizando el reloj local de combustible
+   * (`hostNowMs`) para no regalar repostaje durante la pausa.
    */
-  public resume(timestampMs: number): boolean {
+  public resume(timestampMs: number, hostNowMs?: number): boolean {
     if (this.status !== 'PAUSED' || !Number.isFinite(timestampMs)) {
       return false;
     }
@@ -325,14 +329,16 @@ export class RaceEngine {
       this.lanes[laneId].currentLapPausedMs += pauseDeltaMs;
     }
 
-    this.fuelModel.syncClock(timestampMs);
+    if (hostNowMs !== undefined && Number.isFinite(hostNowMs)) {
+      this.fuelModel.syncClock(hostNowMs);
+    }
     this.pauseStartedAtMs = null;
     this.status = 'RUNNING';
     return true;
   }
 
   /**
-   * Reinicia la sesión a `IDLE` manteniendo la configuración actual.
+   * Reinicia la sesión a `IDLE` manteniendo intacta toda la configuración actual.
    */
   public reset(): RaceSnapshot {
     this.clearSessionMetrics();
@@ -342,8 +348,9 @@ export class RaceEngine {
 
   /**
    * Procesa una entrada en boxes (`PIT_ENTER`) procedente del sensor.
+   * Nunca mezcla `event.timestampMs` (reloj del sensor) con el reloj local de repostaje (`hostNowMs`).
    */
-  public registerPitEnter(event: PitEvent): FuelUpdateResult {
+  public registerPitEnter(event: PitEvent, hostNowMs?: number): FuelUpdateResult {
     if (!this.isFuelActive() || (this.status !== 'RUNNING' && this.status !== 'PAUSED')) {
       return {
         events: [],
@@ -351,17 +358,23 @@ export class RaceEngine {
       };
     }
 
-    const events = this.fuelModel.onPitEnter(event.lane, event.timestampMs, this.status);
+    const events = this.fuelModel.onPitEnter(event.lane, hostNowMs, this.status);
     return {
       events,
       snapshot: this.getSnapshot(),
     };
   }
 
+  /** Alias explícito de `registerPitEnter`. */
+  public onPitEnter(event: PitEvent, hostNowMs?: number): FuelUpdateResult {
+    return this.registerPitEnter(event, hostNowMs);
+  }
+
   /**
    * Procesa una salida de boxes (`PIT_EXIT`) procedente del sensor.
+   * Nunca mezcla `event.timestampMs` (reloj del sensor) con el reloj local de repostaje (`hostNowMs`).
    */
-  public registerPitExit(event: PitEvent): FuelUpdateResult {
+  public registerPitExit(event: PitEvent, hostNowMs?: number): FuelUpdateResult {
     if (!this.isFuelActive()) {
       return {
         events: [],
@@ -369,11 +382,16 @@ export class RaceEngine {
       };
     }
 
-    const events = this.fuelModel.onPitExit(event.lane, event.timestampMs, this.status);
+    const events = this.fuelModel.onPitExit(event.lane, hostNowMs, this.status);
     return {
       events,
       snapshot: this.getSnapshot(),
     };
+  }
+
+  /** Alias explícito de `registerPitExit`. */
+  public onPitExit(event: PitEvent, hostNowMs?: number): FuelUpdateResult {
+    return this.registerPitExit(event, hostNowMs);
   }
 
   /**
@@ -694,7 +712,7 @@ export class RaceEngine {
     };
   }
 
-  private clearSessionMetrics(startTimestampMs?: number): void {
+  private clearSessionMetrics(hostNowMs?: number): void {
     this.startTimestampMs = null;
     this.pauseStartedAtMs = null;
     this.totalPausedMs = 0;
@@ -704,6 +722,6 @@ export class RaceEngine {
     for (const laneId of LANE_IDS) {
       this.lanes[laneId] = this.createEmptyLaneState();
     }
-    this.fuelModel.reset(startTimestampMs);
+    this.fuelModel.reset(hostNowMs);
   }
 }

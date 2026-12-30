@@ -283,6 +283,8 @@ export class SensorView {
   private roiMovedDuringDrag = false;
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private latestFps = 0;
+  private latestMetricsWidth = 0;
+  private latestMetricsHeight = 0;
   private latestCalibrated = false;
   private destroyed = false;
 
@@ -1087,6 +1089,10 @@ export class SensorView {
 
     this.syncControlsFromConfig();
     saveSensorConfig(this.config);
+    this.updateLowPowerStatusText();
+    if (!this.isLowPower && this.sensor.isRunning() && this.latestMetricsWidth > 0) {
+      this.metricsBadgeEl.textContent = `${this.latestFps} FPS · ${this.latestMetricsWidth}×${this.latestMetricsHeight} · CD ${this.config.cooldownMs} ms`;
+    }
   }
 
   /**
@@ -1263,7 +1269,7 @@ export class SensorView {
           ? 'Reconectando…'
           : 'Sin panel';
     const calText = this.latestCalibrated ? 'Pista calibrada' : 'Sin calibrar';
-    this.lowPowerStatusEl.textContent = `${this.latestFps} FPS · ${connText} · ${calText}`;
+    this.lowPowerStatusEl.textContent = `${this.latestFps} FPS · CD ${this.config.cooldownMs} ms · ${connText} · ${calText}`;
   }
 
   private updateLowPowerButtonHighlight(): void {
@@ -1347,6 +1353,8 @@ export class SensorView {
 
   private handleMetrics(metrics: SensorMetrics): void {
     this.latestFps = metrics.fps;
+    this.latestMetricsWidth = metrics.width;
+    this.latestMetricsHeight = metrics.height;
     this.latestCalibrated = metrics.isCalibrated;
     this.updateLowPowerButtonHighlight();
 
@@ -1355,12 +1363,12 @@ export class SensorView {
     }
 
     if (!this.sensor.isRunning() || metrics.width === 0 || metrics.height === 0) {
-      this.metricsBadgeEl.textContent = 'En espera · Sin cámara';
+      this.metricsBadgeEl.textContent = `En espera · CD ${this.config.cooldownMs} ms`;
       this.metricsBadgeEl.classList.remove('is-live');
       return;
     }
 
-    this.metricsBadgeEl.textContent = `${metrics.fps} FPS · ${metrics.width}×${metrics.height}`;
+    this.metricsBadgeEl.textContent = `${metrics.fps} FPS · ${metrics.width}×${metrics.height} · CD ${this.config.cooldownMs} ms`;
     this.metricsBadgeEl.classList.add('is-live');
 
     if (!this.isCalibrating && this.autoRecalibrateTimerId === null) {
@@ -1417,6 +1425,11 @@ export class SensorView {
   private renderCooldownReadout(): void {
     const ms = this.config.cooldownMs;
     this.cooldownOutput.textContent = `${ms} ms (${(ms / 1000).toFixed(1)} s)`;
+    if (!this.isLowPower && !this.sensor.isRunning()) {
+      this.metricsBadgeEl.textContent = `En espera · CD ${ms} ms`;
+    } else if (!this.isLowPower && this.latestMetricsWidth > 0) {
+      this.metricsBadgeEl.textContent = `${this.latestFps} FPS · ${this.latestMetricsWidth}×${this.latestMetricsHeight} · CD ${ms} ms`;
+    }
   }
 
   private renderPitHoldReadout(): void {

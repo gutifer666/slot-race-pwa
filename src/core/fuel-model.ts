@@ -346,19 +346,22 @@ export class FuelModel {
 
   /**
    * Registra la entrada del carril en boxes (`PIT_ENTER`).
+   * El parámetro opcional `hostNowMs` pertenece EXCLUSIVAMENTE al reloj local del host (iPad);
+   * si se omite, no modifica `lastTickMs` para evitar contaminar el reloj de repostaje
+   * con marcas temporales procedentes de otro dispositivo.
    */
   public onPitEnter(
     lane: LaneId,
-    timestampMs: number,
-    raceStatus: FuelRaceStatus
+    hostNowMs?: number,
+    raceStatus: FuelRaceStatus = 'RUNNING'
   ): FuelDomainEvent[] {
     const events: FuelDomainEvent[] = [];
 
-    if (Number.isFinite(timestampMs)) {
+    if (hostNowMs !== undefined && Number.isFinite(hostNowMs)) {
       if (this.lastTickMs === null) {
-        this.lastTickMs = timestampMs;
-      } else if (timestampMs > this.lastTickMs) {
-        events.push(...this.tick(timestampMs, raceStatus));
+        this.lastTickMs = hostNowMs;
+      } else if (hostNowMs > this.lastTickMs) {
+        events.push(...this.tick(hostNowMs, raceStatus));
       }
     }
 
@@ -378,7 +381,7 @@ export class FuelModel {
     events.push({
       type: 'PIT_STARTED',
       lane,
-      timestampMs,
+      timestampMs: hostNowMs ?? this.lastTickMs ?? 0,
       fuelPct: state.fuelPct,
     });
 
@@ -387,19 +390,20 @@ export class FuelModel {
 
   /**
    * Registra la salida del carril de boxes (`PIT_EXIT`).
+   * El parámetro opcional `hostNowMs` pertenece EXCLUSIVAMENTE al reloj local del host (iPad).
    */
   public onPitExit(
     lane: LaneId,
-    timestampMs: number,
-    raceStatus: FuelRaceStatus
+    hostNowMs?: number,
+    raceStatus: FuelRaceStatus = 'RUNNING'
   ): FuelDomainEvent[] {
     const events: FuelDomainEvent[] = [];
 
-    if (Number.isFinite(timestampMs)) {
+    if (hostNowMs !== undefined && Number.isFinite(hostNowMs)) {
       if (this.lastTickMs === null) {
-        this.lastTickMs = timestampMs;
-      } else if (timestampMs > this.lastTickMs) {
-        events.push(...this.tick(timestampMs, raceStatus));
+        this.lastTickMs = hostNowMs;
+      } else if (hostNowMs > this.lastTickMs) {
+        events.push(...this.tick(hostNowMs, raceStatus));
       }
     }
 
@@ -427,7 +431,7 @@ export class FuelModel {
     events.push({
       type: 'PIT_ENDED',
       lane,
-      timestampMs,
+      timestampMs: hostNowMs ?? this.lastTickMs ?? 0,
       fuelPct: state.fuelPct,
     });
 

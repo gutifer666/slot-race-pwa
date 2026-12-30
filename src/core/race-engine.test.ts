@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { LapFilter } from './lap-filter';
 import { RaceEngine } from './race-engine';
 
 describe('RaceEngine', () => {
@@ -266,8 +267,8 @@ describe('RaceEngine', () => {
     expect(invalidLap.lapNumber).toBe(4);
     expect(invalidLap.fuelEvents.map((e) => e.type)).toEqual(['INVALID_LAP_NO_FUEL']);
 
-    // Entra en boxes y reposta 4 s (del 0 % al 100 %)
-    const pitEnter = engine.registerPitEnter({ lane: 1, timestampMs: 21000 });
+    // Entra en boxes y reposta 4 s (del 0 % al 100 %) usando reloj local del host
+    const pitEnter = engine.registerPitEnter({ lane: 1, timestampMs: 21000 }, 21000);
     expect(pitEnter.events.map((e) => e.type)).toEqual(['PIT_STARTED']);
 
     const midTick = engine.tick(23000);
@@ -278,7 +279,7 @@ describe('RaceEngine', () => {
     expect(fullTick.snapshot.lanes[1].fuel.fuelPct).toBe(100);
     expect(fullTick.snapshot.lanes[1].fuel.pitStopsCount).toBe(1);
 
-    const pitExit = engine.registerPitExit({ lane: 1, timestampMs: 25500 });
+    const pitExit = engine.registerPitExit({ lane: 1, timestampMs: 25500 }, 25500);
     expect(pitExit.events.map((e) => e.type)).toEqual(['PIT_ENDED']);
 
     // Tras repostar, la siguiente vuelta vuelve a contar
@@ -305,19 +306,19 @@ describe('RaceEngine', () => {
     engine.registerPass({ lane: 1, timestampMs: 8000 });
     expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(50, 4);
 
-    // Entra en boxes en t = 9000 y reposta 1 s -> 75 %
-    engine.registerPitEnter({ lane: 1, timestampMs: 9000 });
+    // Entra en boxes en t = 9000 (reloj local) y reposta 1 s -> 75 %
+    engine.registerPitEnter({ lane: 1, timestampMs: 9000 }, 9000);
     engine.tick(10000);
     expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(75, 4);
 
     // Bandera Roja en t = 10000 durante 15 s (hasta t = 25000)
-    expect(engine.pause(10000)).toBe(true);
+    expect(engine.pause(10000, 10000)).toBe(true);
     engine.tick(18000);
     engine.tick(25000);
     expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(75, 4);
 
     // Reanuda en t = 25000 y pasa 1 s -> llega al 100 % con FUEL_FULL
-    expect(engine.resume(25000)).toBe(true);
+    expect(engine.resume(25000, 25000)).toBe(true);
     const full = engine.tick(26000);
     expect(full.events.map((e) => e.type)).toEqual(['FUEL_FULL']);
     expect(full.snapshot.lanes[1].fuel.fuelPct).toBe(100);
@@ -351,9 +352,9 @@ describe('RaceEngine', () => {
     // Carril 2 hace 2 vueltas, reposta y completa las 4 vueltas ganando
     engine1.registerPass({ lane: 2, timestampMs: 3500 });
     engine1.registerPass({ lane: 2, timestampMs: 7000 });
-    engine1.registerPitEnter({ lane: 2, timestampMs: 7500 });
+    engine1.registerPitEnter({ lane: 2, timestampMs: 7500 }, 7500);
     engine1.tick(9500);
-    engine1.registerPitExit({ lane: 2, timestampMs: 9600 });
+    engine1.registerPitExit({ lane: 2, timestampMs: 9600 }, 9600);
     engine1.registerPass({ lane: 2, timestampMs: 13000 });
     const l2Win = engine1.registerPass({ lane: 2, timestampMs: 16500 });
     expect(l2Win.accepted).toBe(true);
@@ -389,5 +390,142 @@ describe('RaceEngine', () => {
     expect(doubleDnf.isRaceFinished).toBe(true);
     expect(doubleDnf.winnerLane).toBe(2);
     expect(engine2.getStatus()).toBe('FINISHED');
+  });
+
+  it('regresión Bug 1: reiniciar carrera tras configurar cooldownMs = 700 conserva 700 ms y cuenta vueltas separadas por 1000 ms', () => {
+    const filter = new LapFilter({ threshold: 40, cooldownMs: 2500 });
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 10,
+      startGraceMs: 400,
+    });
+
+    // Usuario cambia cooldown a 700 ms
+    filter.updateConfig({ cooldownMs: 700 });
+    engine.updateConfig({ startGraceMs: 400 });
+
+    // Primera carrera y reinicio
+    engine.startRace(0);
+    engine.reset();
+    filter.reset();
+
+    // Tras reset(), cooldownMs debe permanecer en 700 ms (nunca volver a 2500 ms)
+    expect(filter.getConfig().cooldownMs).toBe(700);
+    expect(engine.getConfig().startGraceMs).toBe(400);
+
+    // Nueva carrera con vueltas consecutivas de 1000 ms: todas deben contar 1 a 1
+    engine.startRace(10000);
+
+    const pass1 = filter.processSample(1, 70, 11000);
+    filter.processSample(1, 5, 11080);
+    expect(pass1).not.toBeNull();
+    const res1 = engine.registerPass(pass1!);
+    expect(res1.accepted).toBe(true);
+    expect(res1.lapNumber).toBe(1);
+    expect(res1.lapTimeMs).toBe(1000);
+
+    const pass2 = filter.processSample(1, 70, 12000);
+    filter.processSample(1, 5, 12080);
+    expect(pass2).not.toBeNull();
+    const res2 = engine.registerPass(pass2!);
+    expect(res2.accepted).toBe(true);
+    expect(res2.lapNumber).toBe(2);
+    expect(res2.lapTimeMs).toBe(1000);
+
+    const pass3 = filter.processSample(1, 70, 13000);
+    filter.processSample(1, 5, 13080);
+    expect(pass3).not.toBeNull();
+    const res3 = engine.registerPass(pass3!);
+    expect(res3.accepted).toBe(true);
+    expect(res3.lapNumber).toBe(3);
+    expect(res3.lapTimeMs).toBe(1000);
+  });
+
+  it('regresión Bug 2 (relojes aislados): PIT_ENTER con timestampMs del iPhone (900000 ms) reposta al 100 % con tick() en reloj local del iPad (1000..6000 ms)', () => {
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 10,
+      fuel: {
+        enabled: true,
+        autonomyLaps: 4, // 25 % por vuelta
+        fullRefuelTimeSec: 4.0, // 25 % / s
+      },
+    });
+
+    // Salida usando reloj del sensor (~880000 ms), reloj local del iPad aún sin ticks
+    engine.startRace(880000);
+
+    // 3 vueltas -> consume 75 % -> queda 25 %
+    engine.registerPass({ lane: 1, timestampMs: 884000 });
+    engine.registerPass({ lane: 1, timestampMs: 888000 });
+    engine.registerPass({ lane: 1, timestampMs: 892000 });
+    expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(25, 4);
+
+    // Llega PIT_ENTER con timestampMs del iPhone (900000 ms)
+    const enterRes = engine.onPitEnter({ lane: 1, timestampMs: 900000 });
+    expect(enterRes.events.map((e) => e.type)).toEqual(['PIT_STARTED']);
+    expect(enterRes.snapshot.lanes[1].fuel.inPit).toBe(true);
+
+    // El iPad llama a tick() con su reloj local (1000, 2000, 3000, 4000 ms)
+    expect(engine.tick(1000).snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(25, 4);
+    expect(engine.tick(2000).snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(50, 4);
+    expect(engine.tick(3000).snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(75, 4);
+
+    const fullRes = engine.tick(4000);
+    expect(fullRes.events.map((e) => e.type)).toEqual(['FUEL_FULL']);
+    expect(fullRes.snapshot.lanes[1].fuel.fuelPct).toBe(100);
+    expect(fullRes.snapshot.lanes[1].fuel.pitStopsCount).toBe(1);
+  });
+
+  it('regresión Bug 2 (0 % + IGNORE_LAPS): cruzar vacío emite INVALID_LAP_NO_FUEL, luego PIT_ENTER reposta desde 0 % y al salir vuelven a contar las vueltas', () => {
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 10,
+      fuel: {
+        enabled: true,
+        autonomyLaps: 3,
+        fullRefuelTimeSec: 3.0, // 33.33 % / s
+        emptyRule: 'IGNORE_LAPS',
+      },
+    });
+
+    engine.startRace(500000, 100);
+
+    // 3 vueltas agotan el depósito al 0 %
+    expect(engine.registerPass({ lane: 1, timestampMs: 503000 }).accepted).toBe(true);
+    expect(engine.registerPass({ lane: 1, timestampMs: 506000 }).accepted).toBe(true);
+    const lap3 = engine.registerPass({ lane: 1, timestampMs: 509000 });
+    expect(lap3.accepted).toBe(true);
+    expect(lap3.snapshot.lanes[1].fuel.fuelPct).toBe(0);
+
+    // Cruza meta sin gasolina -> vuelta no válida (INVALID_LAP_NO_FUEL)
+    const invalidPass = engine.registerPass({ lane: 1, timestampMs: 512000 });
+    expect(invalidPass.accepted).toBe(false);
+    expect(invalidPass.reason).toBe('NO_FUEL');
+    expect(invalidPass.lapNumber).toBe(3);
+    expect(invalidPass.fuelEvents.map((e) => e.type)).toEqual(['INVALID_LAP_NO_FUEL']);
+
+    // Se detiene sobre la ROI justo tras ese paso -> PIT_ENTER con reloj del iPhone
+    const pitEnter = engine.onPitEnter({ lane: 1, timestampMs: 512700 }, 12000);
+    expect(pitEnter.events.map((e) => e.type)).toEqual(['PIT_STARTED']);
+    expect(pitEnter.snapshot.lanes[1].fuel.inPit).toBe(true);
+
+    // Reposta desde 0 % durante 3 segundos (reloj local iPad: 12000 -> 15000)
+    expect(engine.tick(13500).snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(50, 3);
+    const full = engine.tick(15000);
+    expect(full.events.map((e) => e.type)).toEqual(['FUEL_FULL']);
+    expect(full.snapshot.lanes[1].fuel.fuelPct).toBe(100);
+    expect(full.snapshot.lanes[1].fuel.emptyNotified).toBe(false);
+
+    // Sale de boxes -> PIT_EXIT
+    const pitExit = engine.onPitExit({ lane: 1, timestampMs: 516000 }, 15300);
+    expect(pitExit.events.map((e) => e.type)).toEqual(['PIT_ENDED']);
+    expect(pitExit.snapshot.lanes[1].fuel.inPit).toBe(false);
+
+    // Siguiente vuelta tras repostar vuelve a ser válida
+    const lap4 = engine.registerPass({ lane: 1, timestampMs: 520000 });
+    expect(lap4.accepted).toBe(true);
+    expect(lap4.lapNumber).toBe(4);
+    expect(lap4.snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(66.6667, 2);
   });
 });

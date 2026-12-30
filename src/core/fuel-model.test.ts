@@ -231,4 +231,53 @@ describe('FuelModel', () => {
     model.tick(20000, 'RUNNING');
     expect(model.getLaneState(2).fuelPct).toBe(0);
   });
+
+  it('reposta correctamente desde 0 % en modo IGNORE_LAPS tras INVALID_LAP_NO_FUEL y limpia flags de reserva/vacío', () => {
+    const model = new FuelModel({
+      autonomyLaps: 4, // 25 % por vuelta
+      fullRefuelTimeSec: 4.0, // 25 % / s
+      emptyRule: 'IGNORE_LAPS',
+      reserveThresholdPct: 25,
+    });
+    model.reset();
+
+    // Agota las 4 vueltas hasta 0 %
+    for (let i = 1; i <= 4; i += 1) {
+      expect(model.consumeForLap(1, i * 3000, 3000, null).lapValid).toBe(true);
+    }
+    expect(model.getLaneState(1).fuelPct).toBe(0);
+    expect(model.getLaneState(1).emptyNotified).toBe(true);
+
+    // Cruza vacío -> INVALID_LAP_NO_FUEL
+    const invalid = model.consumeForLap(1, 15000, 3000, null);
+    expect(invalid.lapValid).toBe(false);
+    expect(invalid.events.map((e) => e.type)).toEqual(['INVALID_LAP_NO_FUEL']);
+
+    // Entra en boxes sin pasar reloj del sensor (solo reloj local en tick)
+    const enterEvents = model.onPitEnter(1, undefined, 'RUNNING');
+    expect(enterEvents.map((e) => e.type)).toEqual(['PIT_STARTED']);
+    expect(model.getLaneState(1).inPit).toBe(true);
+
+    // Primer tick fija el origen del reloj local; ticks siguientes repostan desde 0 %
+    expect(model.tick(1000, 'RUNNING')).toEqual([]);
+    expect(model.tick(2000, 'RUNNING')).toEqual([]);
+    expect(model.getLaneState(1).fuelPct).toBeCloseTo(25, 4);
+    expect(model.getLaneState(1).emptyNotified).toBe(false);
+
+    // Al subir por encima de 25 % y >= 1.5 vueltas (>= 37.5 %) se limpia reserveNotified
+    expect(model.tick(3000, 'RUNNING')).toEqual([]);
+    expect(model.getLaneState(1).fuelPct).toBeCloseTo(50, 4);
+    expect(model.getLaneState(1).reserveNotified).toBe(false);
+
+    // Llega al 100 % en t = 5000 -> FUEL_FULL
+    const full = model.tick(5000, 'RUNNING');
+    expect(full.map((e) => e.type)).toEqual(['FUEL_FULL']);
+    expect(model.getLaneState(1).fuelPct).toBe(100);
+    expect(model.getLaneState(1).pitStopsCount).toBe(1);
+
+    // Sale de boxes y la siguiente vuelta vuelve a ser válida
+    expect(model.onPitExit(1, 5100, 'RUNNING').map((e) => e.type)).toEqual(['PIT_ENDED']);
+    expect(model.consumeForLap(1, 22000, 3000, null).lapValid).toBe(true);
+    expect(model.getLaneState(1).fuelPct).toBeCloseTo(75, 4);
+  });
 });

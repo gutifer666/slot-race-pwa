@@ -12,6 +12,7 @@ import {
 import { LapFilter } from '../core/lap-filter';
 import type { CalibrationStateMessage } from '../core/protocol';
 import {
+  DEFAULT_START_GRACE_MS,
   DEFAULT_TARGET_LAPS,
   DEFAULT_TRACK_LENGTH_METERS,
   RaceEngine,
@@ -57,7 +58,7 @@ interface PersistedPanelConfig {
   soundEnabled: boolean;
   voiceEnabled: boolean;
   fuel: FuelConfig;
-  pitHoldMs: number;
+  sensor: SensorRuntimeConfig;
   roomCode?: string;
 }
 
@@ -66,6 +67,14 @@ const LAP_PRESETS = [5, 10, 15, 30] as const;
 const F1_LIGHT_COUNT = 5;
 const F1_LIGHT_STEP_MS = 1000;
 const FUEL_UI_RENDER_INTERVAL_MS = 66; // ~15 Hz
+const REMOTE_CONFIG_RESYNC_THROTTLE_MS = 1000;
+
+const DEFAULT_PANEL_SENSOR_CONFIG: SensorRuntimeConfig = {
+  threshold: DEFAULT_SENSOR_THRESHOLD,
+  cooldownMs: DEFAULT_SENSOR_COOLDOWN_MS,
+  autoAdapt: true,
+  pitHoldMs: DEFAULT_SENSOR_PIT_HOLD_MS,
+};
 
 const DEFAULT_PANEL_CONFIG: PersistedPanelConfig = {
   sessionMode: 'RACE',
@@ -78,8 +87,42 @@ const DEFAULT_PANEL_CONFIG: PersistedPanelConfig = {
   soundEnabled: true,
   voiceEnabled: true,
   fuel: { ...DEFAULT_FUEL_CONFIG },
-  pitHoldMs: DEFAULT_SENSOR_PIT_HOLD_MS,
+  sensor: { ...DEFAULT_PANEL_SENSOR_CONFIG },
 };
+
+function sanitizePanelSensorConfig(
+  rawSensor: Partial<SensorRuntimeConfig> | undefined,
+  legacyPitHoldMs?: unknown
+): SensorRuntimeConfig {
+  const threshold =
+    typeof rawSensor?.threshold === 'number' && Number.isFinite(rawSensor.threshold)
+      ? Math.round(Math.min(150, Math.max(5, rawSensor.threshold)))
+      : DEFAULT_PANEL_SENSOR_CONFIG.threshold;
+  const cooldownMs =
+    typeof rawSensor?.cooldownMs === 'number' && Number.isFinite(rawSensor.cooldownMs)
+      ? Math.round(Math.min(10000, Math.max(500, rawSensor.cooldownMs)))
+      : DEFAULT_PANEL_SENSOR_CONFIG.cooldownMs;
+  const autoAdapt =
+    typeof rawSensor?.autoAdapt === 'boolean'
+      ? rawSensor.autoAdapt
+      : DEFAULT_PANEL_SENSOR_CONFIG.autoAdapt;
+  const rawPitHold =
+    typeof rawSensor?.pitHoldMs === 'number'
+      ? rawSensor.pitHoldMs
+      : typeof legacyPitHoldMs === 'number'
+        ? legacyPitHoldMs
+        : DEFAULT_PANEL_SENSOR_CONFIG.pitHoldMs;
+  const pitHoldMs = Number.isFinite(rawPitHold)
+    ? Math.round(Math.min(PIT_HOLD_MAX_MS, Math.max(PIT_HOLD_MIN_MS, rawPitHold)))
+    : DEFAULT_PANEL_SENSOR_CONFIG.pitHoldMs;
+
+  return {
+    threshold,
+    cooldownMs,
+    autoAdapt,
+    pitHoldMs,
+  };
+}
 
 function loadPanelConfig(): PersistedPanelConfig {
   try {
@@ -87,7 +130,7 @@ function loadPanelConfig(): PersistedPanelConfig {
     if (!raw) {
       return structuredClone(DEFAULT_PANEL_CONFIG);
     }
-    const parsed = JSON.parse(raw) as Partial<PersistedPanelConfig>;
+    const parsed = JSON.parse(raw) as Partial<PersistedPanelConfig> & { pitHoldMs?: unknown };
     return {
       sessionMode: parsed.sessionMode === 'PRACTICE' ? 'PRACTICE' : 'RACE',
       targetLaps:
@@ -117,10 +160,7 @@ function loadPanelConfig(): PersistedPanelConfig {
           ? parsed.voiceEnabled
           : DEFAULT_PANEL_CONFIG.voiceEnabled,
       fuel: sanitizeFuelConfig(parsed.fuel, DEFAULT_FUEL_CONFIG),
-      pitHoldMs:
-        typeof parsed.pitHoldMs === 'number' && Number.isFinite(parsed.pitHoldMs)
-          ? Math.round(Math.min(PIT_HOLD_MAX_MS, Math.max(PIT_HOLD_MIN_MS, parsed.pitHoldMs)))
-          : DEFAULT_PANEL_CONFIG.pitHoldMs,
+      sensor: sanitizePanelSensorConfig(parsed.sensor, parsed.pitHoldMs),
       roomCode: typeof parsed.roomCode === 'string' ? parsed.roomCode : undefined,
     };
   } catch {
@@ -339,6 +379,8 @@ export class RacePanelView {
   private lightsOutBannerTimerId: number | null = null;
   private fuelRafId: number | null = null;
   private lastFuelRenderAtMs = 0;
+  private lastRemoteConfigResyncAtMs = 0;
+  private lastConfirmedRemoteConfig: SensorRuntimeConfig | null = null;
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private destroyed = false;
 
@@ -366,18 +408,14 @@ export class RacePanelView {
         pitHoldMs: this.localPersistedSensorConfig.pitHoldMs,
       };
     } else {
-      this.sensorConfig = {
-        threshold: DEFAULT_SENSOR_THRESHOLD,
-        cooldownMs: DEFAULT_SENSOR_COOLDOWN_MS,
-        autoAdapt: true,
-        pitHoldMs: this.panelConfig.pitHoldMs,
-      };
+      // Fuente de verdad única en modo Dual-Device: el Panel manda sobre la configuración del sensor
+      this.sensorConfig = { ...this.panelConfig.sensor };
     }
 
     this.engine = new RaceEngine({
       mode: this.panelConfig.sessionMode,
       targetLaps: this.panelConfig.targetLaps,
-      startGraceMs: Math.max(400, this.sensorConfig.cooldownMs),
+      startGraceMs: Math.min(DEFAULT_START_GRACE_MS, this.sensorConfig.cooldownMs),
       trackLengthMeters: this.panelConfig.trackLengthMeters,
       laneNames: this.panelConfig.laneNames,
       fuel: this.panelConfig.fuel,
@@ -985,6 +1023,9 @@ export class RacePanelView {
           this.updatePairingLiveStatus();
           if (state === 'connected') {
             this.calibrateBtn.disabled = false;
+            // Al conectar el sensor, el Panel impone inmediatamente su configuración guardada
+            this.lastRemoteConfigResyncAtMs = performance.now();
+            this.host?.sendConfig(this.sensorConfig);
             if (this.pairingDialog?.open) {
               window.setTimeout(() => {
                 if (this.connectionState === 'connected' && this.pairingDialog?.open) {
@@ -993,6 +1034,7 @@ export class RacePanelView {
               }, 900);
             }
           } else {
+            this.lastConfirmedRemoteConfig = null;
             this.isRemoteCalibrating = false;
             this.calibrateBtn.disabled = true;
             this.calibrateBtn.textContent = 'Calibrar Sensor';
@@ -1003,12 +1045,41 @@ export class RacePanelView {
           this.handleRemoteCalibrationState(msg);
         }),
         this.host.onRemoteConfig((remoteCfg) => {
-          this.sensorConfig = remoteCfg;
-          this.panelConfig.pitHoldMs = remoteCfg.pitHoldMs;
-          this.engine.updateConfig({
-            startGraceMs: Math.max(400, remoteCfg.cooldownMs),
-          });
-          this.syncSensorSlidersFromState();
+          // PROHIBIDO sobrescribir la configuración/sliders del iPad con telemetría periódica.
+          // Solo registramos lo confirmado por el sensor y reenviamos CMD_SET_CONFIG si hay desfase.
+          this.lastConfirmedRemoteConfig = remoteCfg;
+          const matchesPanel =
+            remoteCfg.threshold === this.sensorConfig.threshold &&
+            remoteCfg.cooldownMs === this.sensorConfig.cooldownMs &&
+            remoteCfg.autoAdapt === this.sensorConfig.autoAdapt &&
+            remoteCfg.pitHoldMs === this.sensorConfig.pitHoldMs;
+
+          if (!matchesPanel && this.connectionState === 'connected') {
+            const now = performance.now();
+            if (now - this.lastRemoteConfigResyncAtMs >= REMOTE_CONFIG_RESYNC_THROTTLE_MS) {
+              this.lastRemoteConfigResyncAtMs = now;
+              this.host?.sendConfig(this.sensorConfig);
+            }
+          }
+          this.renderSensorStatusBadge();
+          this.updateSensorSyncNote();
+        }),
+        this.host.onPitTelemetry((remotePit) => {
+          // Red de seguridad: si el sensor reporta un coche parado en boxes durante RUNNING
+          // y el Panel aún no lo tenía marcado en boxes (p. ej. paquete perdido o parado antes de GO)
+          if (this.engine.getStatus() !== 'RUNNING' || !this.engine.isFuelActive()) {
+            return;
+          }
+          const snap = this.engine.getSnapshot();
+          for (const lane of LANE_IDS) {
+            const engineInPit = snap.lanes[lane].fuel.inPit;
+            const isDnf = snap.lanes[lane].fuel.isDnf;
+            if (remotePit[lane] && !engineInPit && !isDnf) {
+              this.handlePitEnter({ lane, timestampMs: performance.now() });
+            } else if (!remotePit[lane] && engineInPit) {
+              this.handlePitExit({ lane, timestampMs: performance.now() });
+            }
+          }
         }),
         this.host.onRoomCodeChange((roomCode) => {
           this.panelConfig.roomCode = roomCode;
@@ -1168,27 +1239,36 @@ export class RacePanelView {
       this.pushSensorConfigChange({ autoAdapt: this.toggleAutoAdapt.checked });
     });
 
-    this.sliderThreshold.addEventListener('input', () => {
+    const onThresholdUpdate = (): void => {
       const threshold = Math.round(Number(this.sliderThreshold.value));
       updateRangeProgressVar(this.sliderThreshold);
       this.outputThreshold.textContent = String(threshold);
       this.pushSensorConfigChange({ threshold });
-    });
+    };
+    this.sliderThreshold.addEventListener('input', onThresholdUpdate);
+    this.sliderThreshold.addEventListener('change', onThresholdUpdate);
 
-    this.sliderCooldown.addEventListener('input', () => {
+    const onCooldownUpdate = (): void => {
       const cooldownMs = Math.round(Number(this.sliderCooldown.value));
       updateRangeProgressVar(this.sliderCooldown);
       this.outputCooldown.textContent = `${cooldownMs} ms (${(cooldownMs / 1000).toFixed(1)} s)`;
       this.pushSensorConfigChange({ cooldownMs });
-    });
+    };
+    this.sliderCooldown.addEventListener('input', onCooldownUpdate);
+    this.sliderCooldown.addEventListener('change', onCooldownUpdate);
 
-    this.sliderPitHold.addEventListener('input', () => {
+    const onPitHoldUpdate = (): void => {
       const pitHoldMs = Math.round(Number(this.sliderPitHold.value));
       updateRangeProgressVar(this.sliderPitHold);
       this.outputPitHold.textContent = `${pitHoldMs} ms (${(pitHoldMs / 1000).toFixed(2)} s)`;
-      this.panelConfig.pitHoldMs = pitHoldMs;
-      savePanelConfig(this.panelConfig);
       this.pushSensorConfigChange({ pitHoldMs });
+    };
+    this.sliderPitHold.addEventListener('input', onPitHoldUpdate);
+    this.sliderPitHold.addEventListener('change', onPitHoldUpdate);
+
+    // Al pulsar "Listo" o cerrar el modal de Ajustes, persistimos y reenviamos la configuración completa
+    this.settingsDialog.addEventListener('close', () => {
+      this.pushSensorConfigChange({ ...this.sensorConfig });
     });
 
     // Ajustes de Combustible y Boxes
@@ -1239,37 +1319,40 @@ export class RacePanelView {
   }
 
   private pushSensorConfigChange(partial: Partial<SensorRuntimeConfig>): void {
-    this.sensorConfig = {
+    this.sensorConfig = sanitizePanelSensorConfig({
       ...this.sensorConfig,
       ...partial,
-    };
+    });
+    this.panelConfig.sensor = { ...this.sensorConfig };
+    savePanelConfig(this.panelConfig);
 
-    if (partial.cooldownMs !== undefined) {
-      this.engine.updateConfig({
-        startGraceMs: Math.max(400, partial.cooldownMs),
-      });
-    }
+    this.engine.updateConfig({
+      startGraceMs: Math.min(DEFAULT_START_GRACE_MS, this.sensorConfig.cooldownMs),
+    });
 
     this.renderMiniThresholdMarks();
+    this.renderSensorStatusBadge();
+    this.updateSensorSyncNote();
 
     if (this.host) {
-      this.host.sendConfig(partial);
+      this.lastRemoteConfigResyncAtMs = performance.now();
+      this.host.sendConfig(this.sensorConfig);
     } else if (this.localSensor && this.localPersistedSensorConfig) {
       if (partial.threshold !== undefined) {
-        this.localSensor.updateFilterConfig({ threshold: partial.threshold });
-        this.localPersistedSensorConfig.threshold = partial.threshold;
+        this.localSensor.updateFilterConfig({ threshold: this.sensorConfig.threshold });
+        this.localPersistedSensorConfig.threshold = this.sensorConfig.threshold;
       }
       if (partial.cooldownMs !== undefined) {
-        this.localSensor.updateFilterConfig({ cooldownMs: partial.cooldownMs });
-        this.localPersistedSensorConfig.cooldownMs = partial.cooldownMs;
+        this.localSensor.updateFilterConfig({ cooldownMs: this.sensorConfig.cooldownMs });
+        this.localPersistedSensorConfig.cooldownMs = this.sensorConfig.cooldownMs;
       }
       if (partial.pitHoldMs !== undefined) {
-        this.localSensor.updateFilterConfig({ pitHoldMs: partial.pitHoldMs });
-        this.localPersistedSensorConfig.pitHoldMs = partial.pitHoldMs;
+        this.localSensor.updateFilterConfig({ pitHoldMs: this.sensorConfig.pitHoldMs });
+        this.localPersistedSensorConfig.pitHoldMs = this.sensorConfig.pitHoldMs;
       }
       if (partial.autoAdapt !== undefined) {
-        this.localSensor.setAutoAdapt(partial.autoAdapt);
-        this.localPersistedSensorConfig.autoAdaptLight = partial.autoAdapt;
+        this.localSensor.setAutoAdapt(this.sensorConfig.autoAdapt);
+        this.localPersistedSensorConfig.autoAdaptLight = this.sensorConfig.autoAdapt;
       }
       saveSensorConfig(this.localPersistedSensorConfig);
     }
@@ -1308,7 +1391,7 @@ export class RacePanelView {
     if (this.panelConfig.sessionMode === 'PRACTICE') {
       this.cancelCountdownTimers();
       this.clearF1Lights();
-      this.engine.startRace(this.getSensorNowMs());
+      this.engine.startRace(this.getSensorNowMs(), performance.now());
       this.audio.playLightsOut();
       this.raceStateBannerEl.textContent = 'Práctica libre activa';
       this.lightsBarEl.classList.remove('is-red-flag', 'is-countdown');
@@ -1357,7 +1440,7 @@ export class RacePanelView {
       this.lightsBarEl.classList.add('is-green');
       this.raceStateBannerEl.textContent = '¡SALIDA!';
 
-      this.engine.startRace(this.getSensorNowMs());
+      this.engine.startRace(this.getSensorNowMs(), performance.now());
       this.audio.playLightsOut();
       this.renderRaceSnapshot(this.engine.getSnapshot());
       this.startFuelLoop();
@@ -1377,14 +1460,14 @@ export class RacePanelView {
     const status = this.engine.getStatus();
     if (status === 'RUNNING') {
       this.stopFuelLoop();
-      this.engine.pause(this.getSensorNowMs());
+      this.engine.pause(this.getSensorNowMs(), performance.now());
       this.audio.playRedFlag();
       this.lightsBarEl.classList.remove('is-green');
       this.lightsBarEl.classList.add('is-red-flag');
       this.raceStateBannerEl.textContent = 'BANDERA ROJA · Carrera pausada';
       this.renderRaceSnapshot(this.engine.getSnapshot());
     } else if (status === 'PAUSED') {
-      this.engine.resume(this.getSensorNowMs());
+      this.engine.resume(this.getSensorNowMs(), performance.now());
       this.audio.playLightsOut();
       this.lightsBarEl.classList.remove('is-red-flag');
       this.lightsBarEl.classList.add('is-green');
@@ -1407,6 +1490,7 @@ export class RacePanelView {
     this.podiumSectionEl.hidden = true;
     for (const lane of LANE_IDS) {
       this.laneUi[lane].noFuelFlash.hidden = true;
+      this.laneUi[lane].card.classList.remove('is-nofuel-flash');
       this.localRoiOverlay?.setLaneInPit(lane, false);
     }
     this.renderRaceSnapshot(snap);
@@ -1414,7 +1498,16 @@ export class RacePanelView {
 
   private handlePitEnter(event: PitEvent): void {
     this.localRoiOverlay?.setLaneInPit(event.lane, true);
-    const res = this.engine.registerPitEnter(event);
+    const res = this.engine.onPitEnter(event, performance.now());
+    if (res.events.some((e) => e.type === 'PIT_STARTED')) {
+      const ui = this.laneUi[event.lane];
+      if (ui.noFuelTimer !== null) {
+        window.clearTimeout(ui.noFuelTimer);
+        ui.noFuelTimer = null;
+      }
+      ui.noFuelFlash.hidden = true;
+      ui.card.classList.remove('is-nofuel-flash');
+    }
     this.handleFuelEvents(res.events, res.snapshot);
     this.renderFuelSnapshot(res.snapshot);
     this.syncRefuelAudio(res.snapshot);
@@ -1422,7 +1515,7 @@ export class RacePanelView {
 
   private handlePitExit(event: PitEvent): void {
     this.localRoiOverlay?.setLaneInPit(event.lane, false);
-    const res = this.engine.registerPitExit(event);
+    const res = this.engine.onPitExit(event, performance.now());
     this.handleFuelEvents(res.events, res.snapshot);
     this.renderFuelSnapshot(res.snapshot);
     this.syncRefuelAudio(res.snapshot);
@@ -1438,7 +1531,8 @@ export class RacePanelView {
         return;
       }
 
-      const tickResult = this.engine.tick(this.getSensorNowMs());
+      // Reloj estrictamente local del host (iPad): nunca mezclar con reloj del iPhone
+      const tickResult = this.engine.tick(performance.now());
       const hasEvents = tickResult.events.length > 0;
       if (hasEvents) {
         this.handleFuelEvents(tickResult.events, tickResult.snapshot);
@@ -1804,7 +1898,7 @@ export class RacePanelView {
       }
       const calSuffix = this.latestMetrics.isCalibrated ? 'Calibrada' : 'Sin calibrar';
       badge.className = `badge badge-conn ${this.latestMetrics.isCalibrated ? 'conn-connected' : 'conn-reconnecting'}`;
-      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Local · ${this.latestMetrics.fps} FPS · ${calSuffix}`;
+      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Local · ${this.latestMetrics.fps} FPS · CD ${this.sensorConfig.cooldownMs} ms · ${calSuffix}`;
       this.calibrateBtn.classList.toggle('needs-recalibration', !this.latestMetrics.isCalibrated);
       return;
     }
@@ -1812,10 +1906,11 @@ export class RacePanelView {
     if (this.connectionState === 'connected') {
       const latency = this.host?.getLatencyMs();
       const latencyPart = latency !== null && latency !== undefined ? ` · ${latency} ms` : '';
+      const activeCooldown = this.lastConfirmedRemoteConfig?.cooldownMs ?? this.sensorConfig.cooldownMs;
       const calPart = this.latestMetrics.isCalibrated ? '' : ' · Sin calibrar';
       const variant = this.latestMetrics.isCalibrated ? 'conn-connected' : 'conn-reconnecting';
       badge.className = `badge badge-conn ${variant}`;
-      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Conectado · ${this.latestMetrics.fps} FPS${latencyPart}${calPart}`;
+      badge.innerHTML = `<span class="status-dot" aria-hidden="true"></span>Conectado · ${this.latestMetrics.fps} FPS${latencyPart} · CD ${activeCooldown} ms${calPart}`;
       if (!this.isRemoteCalibrating) {
         this.calibrateBtn.classList.toggle('needs-recalibration', !this.latestMetrics.isCalibrated);
       }
@@ -2051,12 +2146,25 @@ export class RacePanelView {
     updateRangeProgressVar(this.sliderCooldown);
     updateRangeProgressVar(this.sliderPitHold);
     this.renderMiniThresholdMarks();
+    this.updateSensorSyncNote();
+  }
 
-    if (this.sourceMode === 'remote') {
+  private updateSensorSyncNote(): void {
+    if (this.sourceMode !== 'remote') {
+      return;
+    }
+    if (this.connectionState !== 'connected') {
       this.sensorSyncNoteEl.textContent =
-        this.connectionState === 'connected'
-          ? 'Conectado al iPhone: los cambios se aplican y guardan en remoto al instante.'
-          : 'Conecta el sensor iPhone para sincronizar estos parámetros en remoto.';
+        `Guardado en el iPad (CD ${this.sensorConfig.cooldownMs} ms): se sincronizará al conectar el iPhone.`;
+      return;
+    }
+    const confirmed = this.lastConfirmedRemoteConfig;
+    if (confirmed && confirmed.cooldownMs === this.sensorConfig.cooldownMs) {
+      this.sensorSyncNoteEl.textContent =
+        `Sincronizado con el iPhone · Cooldown activo: ${confirmed.cooldownMs} ms · Umbral: ${confirmed.threshold} · Boxes: ${confirmed.pitHoldMs} ms.`;
+    } else {
+      this.sensorSyncNoteEl.textContent =
+        `Enviando ajustes al iPhone (Cooldown objetivo: ${this.sensorConfig.cooldownMs} ms)…`;
     }
   }
 
