@@ -14,6 +14,7 @@ import {
   type LaneId,
   type LanePassEvent,
   type LaneSignalReading,
+  type PitEvent,
   type SensorConnectionState,
   type SensorMetrics,
   type SensorPort,
@@ -52,6 +53,7 @@ export class WebRtcPanelHost implements SensorPort {
 
   private passCounts: Record<LaneId, number> = { 1: 0, 2: 0 };
   private lastPassTimestampMs: Record<LaneId, number | null> = { 1: null, 2: null };
+  private laneInPit: Record<LaneId, boolean> = { 1: false, 2: false };
 
   private latestMetrics: SensorMetrics = {
     fps: 0,
@@ -68,6 +70,8 @@ export class WebRtcPanelHost implements SensorPort {
   } | null = null;
 
   private readonly passListeners = new Set<(event: LanePassEvent) => void>();
+  private readonly pitEnterListeners = new Set<(event: PitEvent) => void>();
+  private readonly pitExitListeners = new Set<(event: PitEvent) => void>();
   private readonly signalListeners = new Set<(reading: LaneSignalReading) => void>();
   private readonly metricsListeners = new Set<(metrics: SensorMetrics) => void>();
   private readonly connectionListeners = new Set<(state: SensorConnectionState) => void>();
@@ -130,6 +134,20 @@ export class WebRtcPanelHost implements SensorPort {
     };
   }
 
+  public onPitEnter(callback: (event: PitEvent) => void): Unsubscribe {
+    this.pitEnterListeners.add(callback);
+    return () => {
+      this.pitEnterListeners.delete(callback);
+    };
+  }
+
+  public onPitExit(callback: (event: PitEvent) => void): Unsubscribe {
+    this.pitExitListeners.add(callback);
+    return () => {
+      this.pitExitListeners.delete(callback);
+    };
+  }
+
   public onSignal(listener: (reading: LaneSignalReading) => void): Unsubscribe {
     this.signalListeners.add(listener);
     return () => {
@@ -186,6 +204,7 @@ export class WebRtcPanelHost implements SensorPort {
     this.peerReady = false;
     this.stopHeartbeatLoop();
     this.rejectPendingCalibration('Host detenido');
+    this.emitSyntheticPitExitsIfNeeded();
     this.closeActiveConnection();
 
     if (this.peer) {
@@ -252,6 +271,7 @@ export class WebRtcPanelHost implements SensorPort {
       ...(partial.threshold !== undefined ? { threshold: partial.threshold } : {}),
       ...(partial.cooldownMs !== undefined ? { cooldownMs: partial.cooldownMs } : {}),
       ...(partial.autoAdapt !== undefined ? { autoAdapt: partial.autoAdapt } : {}),
+      ...(partial.pitHoldMs !== undefined ? { pitHoldMs: partial.pitHoldMs } : {}),
     });
   }
 
@@ -362,6 +382,7 @@ export class WebRtcPanelHost implements SensorPort {
       }
       this.connection = null;
       this.latencyMs = null;
+      this.emitSyntheticPitExitsIfNeeded();
       this.rejectPendingCalibration('El sensor se desconectó durante la calibración.');
       this.setConnectionState('disconnected');
     });
@@ -421,6 +442,30 @@ export class WebRtcPanelHost implements SensorPort {
         return;
       }
 
+      case 'PIT_ENTER': {
+        this.laneInPit[msg.lane] = true;
+        const event: PitEvent = {
+          lane: msg.lane,
+          timestampMs: msg.timestampMs,
+        };
+        for (const listener of this.pitEnterListeners) {
+          listener(event);
+        }
+        return;
+      }
+
+      case 'PIT_EXIT': {
+        this.laneInPit[msg.lane] = false;
+        const event: PitEvent = {
+          lane: msg.lane,
+          timestampMs: msg.timestampMs,
+        };
+        for (const listener of this.pitExitListeners) {
+          listener(event);
+        }
+        return;
+      }
+
       case 'SENSOR_TELEMETRY': {
         this.latestMetrics = {
           fps: msg.fps,
@@ -448,10 +493,14 @@ export class WebRtcPanelHost implements SensorPort {
           }
         }
 
+        this.laneInPit[1] = msg.inPit1;
+        this.laneInPit[2] = msg.inPit2;
+
         this.latestConfig = {
           threshold: msg.threshold,
           cooldownMs: msg.cooldownMs,
           autoAdapt: msg.autoAdapt,
+          pitHoldMs: msg.pitHoldMs,
         };
         for (const listener of this.configListeners) {
           listener(this.latestConfig);
@@ -500,6 +549,7 @@ export class WebRtcPanelHost implements SensorPort {
         this.sendMessage({ type: 'PING', sentAtMs: now });
         const silenceMs = now - this.lastActivityAtMs;
         if (silenceMs > DISCONNECTED_AFTER_MS) {
+          this.emitSyntheticPitExitsIfNeeded();
           this.closeActiveConnection();
           this.latencyMs = null;
           this.setConnectionState('disconnected');
@@ -536,6 +586,19 @@ export class WebRtcPanelHost implements SensorPort {
     this.connectionState = next;
     for (const listener of this.connectionListeners) {
       listener(next);
+    }
+  }
+
+  private emitSyntheticPitExitsIfNeeded(): void {
+    const nowMs = this.getEstimatedSensorNowMs();
+    for (const lane of LANE_IDS) {
+      if (this.laneInPit[lane]) {
+        this.laneInPit[lane] = false;
+        const event: PitEvent = { lane, timestampMs: nowMs };
+        for (const listener of this.pitExitListeners) {
+          listener(event);
+        }
+      }
     }
   }
 

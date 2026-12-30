@@ -232,4 +232,162 @@ describe('RaceEngine', () => {
     expect(olderTs.accepted).toBe(false);
     expect(olderTs.reason).toBe('NON_MONOTONIC');
   });
+
+  it('integra consumo de combustible, regla IGNORE_LAPS y repostaje en boxes mediante tick(nowMs)', () => {
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 10,
+      fuel: {
+        enabled: true,
+        autonomyLaps: 4, // 25 % por vuelta
+        fullRefuelTimeSec: 4.0, // 25 % / s
+        emptyRule: 'IGNORE_LAPS',
+      },
+    });
+    engine.startRace(0);
+
+    // 4 vueltas agotan el depósito (vuelta 3 dispara LOW_FUEL, vuelta 4 FUEL_EMPTY y cuenta)
+    expect(engine.registerPass({ lane: 1, timestampMs: 4000 }).accepted).toBe(true);
+    expect(engine.registerPass({ lane: 1, timestampMs: 8000 }).accepted).toBe(true);
+    const lap3 = engine.registerPass({ lane: 1, timestampMs: 12000 });
+    expect(lap3.accepted).toBe(true);
+    expect(lap3.fuelEvents.map((e) => e.type)).toEqual(['LOW_FUEL']);
+
+    const lap4 = engine.registerPass({ lane: 1, timestampMs: 16000 });
+    expect(lap4.accepted).toBe(true);
+    expect(lap4.lapNumber).toBe(4);
+    expect(lap4.fuelEvents.map((e) => e.type)).toEqual(['FUEL_EMPTY']);
+    expect(lap4.snapshot.lanes[1].fuel.fuelPct).toBe(0);
+
+    // Vuelta 5 sin gasolina: no cuenta y emite INVALID_LAP_NO_FUEL
+    const invalidLap = engine.registerPass({ lane: 1, timestampMs: 20000 });
+    expect(invalidLap.accepted).toBe(false);
+    expect(invalidLap.reason).toBe('NO_FUEL');
+    expect(invalidLap.lapNumber).toBe(4);
+    expect(invalidLap.fuelEvents.map((e) => e.type)).toEqual(['INVALID_LAP_NO_FUEL']);
+
+    // Entra en boxes y reposta 4 s (del 0 % al 100 %)
+    const pitEnter = engine.registerPitEnter({ lane: 1, timestampMs: 21000 });
+    expect(pitEnter.events.map((e) => e.type)).toEqual(['PIT_STARTED']);
+
+    const midTick = engine.tick(23000);
+    expect(midTick.snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(50, 4);
+
+    const fullTick = engine.tick(25000);
+    expect(fullTick.events.map((e) => e.type)).toEqual(['FUEL_FULL']);
+    expect(fullTick.snapshot.lanes[1].fuel.fuelPct).toBe(100);
+    expect(fullTick.snapshot.lanes[1].fuel.pitStopsCount).toBe(1);
+
+    const pitExit = engine.registerPitExit({ lane: 1, timestampMs: 25500 });
+    expect(pitExit.events.map((e) => e.type)).toEqual(['PIT_ENDED']);
+
+    // Tras repostar, la siguiente vuelta vuelve a contar
+    const lap5 = engine.registerPass({ lane: 1, timestampMs: 30000 });
+    expect(lap5.accepted).toBe(true);
+    expect(lap5.lapNumber).toBe(5);
+    expect(lap5.snapshot.lanes[1].fuel.fuelPct).toBeCloseTo(75, 4);
+  });
+
+  it('congela el repostaje durante Bandera Roja (PAUSED) y lo reanuda al volver a RUNNING', () => {
+    const engine = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 10,
+      fuel: {
+        enabled: true,
+        autonomyLaps: 4, // 25 % por vuelta
+        fullRefuelTimeSec: 4.0, // 25 % / s
+      },
+    });
+    engine.startRace(0);
+
+    // Dos vueltas -> queda 50 %
+    engine.registerPass({ lane: 1, timestampMs: 4000 });
+    engine.registerPass({ lane: 1, timestampMs: 8000 });
+    expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(50, 4);
+
+    // Entra en boxes en t = 9000 y reposta 1 s -> 75 %
+    engine.registerPitEnter({ lane: 1, timestampMs: 9000 });
+    engine.tick(10000);
+    expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(75, 4);
+
+    // Bandera Roja en t = 10000 durante 15 s (hasta t = 25000)
+    expect(engine.pause(10000)).toBe(true);
+    engine.tick(18000);
+    engine.tick(25000);
+    expect(engine.getSnapshot().lanes[1].fuel.fuelPct).toBeCloseTo(75, 4);
+
+    // Reanuda en t = 25000 y pasa 1 s -> llega al 100 % con FUEL_FULL
+    expect(engine.resume(25000)).toBe(true);
+    const full = engine.tick(26000);
+    expect(full.events.map((e) => e.type)).toEqual(['FUEL_FULL']);
+    expect(full.snapshot.lanes[1].fuel.fuelPct).toBe(100);
+  });
+
+  it('gestiona regla DNF: si solo uno abandona el otro puede ganar; si ambos abandonan termina la carrera', () => {
+    // Caso 1: Carril 1 abandona por DNF y Carril 2 completa las vueltas para ganar
+    const engine1 = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 4,
+      fuel: {
+        enabled: true,
+        autonomyLaps: 3,
+        fullRefuelTimeSec: 2.0,
+        emptyRule: 'DNF',
+      },
+    });
+    engine1.startRace(0);
+
+    // Carril 1 agota sus 3 vueltas y cruza en la 4ª sin repostar -> DNF
+    engine1.registerPass({ lane: 1, timestampMs: 3000 });
+    engine1.registerPass({ lane: 1, timestampMs: 6000 });
+    engine1.registerPass({ lane: 1, timestampMs: 9000 });
+    const l1Dnf = engine1.registerPass({ lane: 1, timestampMs: 12000 });
+    expect(l1Dnf.accepted).toBe(false);
+    expect(l1Dnf.reason).toBe('DNF');
+    expect(l1Dnf.fuelEvents.map((e) => e.type)).toEqual(['DNF_NO_FUEL']);
+    expect(l1Dnf.isRaceFinished).toBe(false);
+    expect(engine1.getStatus()).toBe('RUNNING');
+
+    // Carril 2 hace 2 vueltas, reposta y completa las 4 vueltas ganando
+    engine1.registerPass({ lane: 2, timestampMs: 3500 });
+    engine1.registerPass({ lane: 2, timestampMs: 7000 });
+    engine1.registerPitEnter({ lane: 2, timestampMs: 7500 });
+    engine1.tick(9500);
+    engine1.registerPitExit({ lane: 2, timestampMs: 9600 });
+    engine1.registerPass({ lane: 2, timestampMs: 13000 });
+    const l2Win = engine1.registerPass({ lane: 2, timestampMs: 16500 });
+    expect(l2Win.accepted).toBe(true);
+    expect(l2Win.isRaceFinished).toBe(true);
+    expect(l2Win.winnerLane).toBe(2);
+
+    // Caso 2: Ambos coches quedan en DNF -> carrera finaliza y gana el líder
+    const engine2 = new RaceEngine({
+      mode: 'RACE',
+      targetLaps: 6,
+      fuel: {
+        enabled: true,
+        autonomyLaps: 3,
+        emptyRule: 'DNF',
+      },
+    });
+    engine2.startRace(0);
+
+    // Carril 2 hace 3 vueltas más rápido que Carril 1
+    engine2.registerPass({ lane: 2, timestampMs: 3000 });
+    engine2.registerPass({ lane: 2, timestampMs: 6000 });
+    engine2.registerPass({ lane: 2, timestampMs: 9000 });
+
+    engine2.registerPass({ lane: 1, timestampMs: 3500 });
+    engine2.registerPass({ lane: 1, timestampMs: 7000 });
+    engine2.registerPass({ lane: 1, timestampMs: 10500 });
+
+    // Ambos cruzan sin gasolina -> DNF ambos -> termina y gana Carril 2 (mejor tiempo total)
+    expect(engine2.registerPass({ lane: 1, timestampMs: 14000 }).isRaceFinished).toBe(false);
+    const doubleDnf = engine2.registerPass({ lane: 2, timestampMs: 14500 });
+    expect(doubleDnf.accepted).toBe(false);
+    expect(doubleDnf.reason).toBe('DNF');
+    expect(doubleDnf.isRaceFinished).toBe(true);
+    expect(doubleDnf.winnerLane).toBe(2);
+    expect(engine2.getStatus()).toBe('FINISHED');
+  });
 });

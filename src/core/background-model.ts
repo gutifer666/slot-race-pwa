@@ -3,6 +3,8 @@ export interface BackgroundModelConfig {
   alpha?: number;
   /** Umbral de frameDelta por debajo del cual se asume escena estable y se adapta el fondo (por defecto 8) */
   maxFrameDeltaForAdapt?: number;
+  /** Factor sobre threshold para considerar el carril ocupado y congelar la EMA (por defecto 0.65) */
+  occupancyThresholdRatio?: number;
   /** Activa o desactiva la adaptación automática de luz */
   autoAdapt?: boolean;
 }
@@ -20,17 +22,20 @@ export interface FrameEvaluation {
 
 export const DEFAULT_EMA_ALPHA = 0.04;
 export const DEFAULT_MAX_FRAME_DELTA_FOR_ADAPT = 8;
+export const DEFAULT_OCCUPANCY_THRESHOLD_RATIO = 0.65;
 
 /**
  * Modelo de fondo RGB puro por carril con media móvil exponencial (EMA)
- * condicionada por movimiento entre fotogramas consecutivos (frameDelta).
+ * condicionada por movimiento entre fotogramas consecutivos (frameDelta)
+ * y congelada por ocupación (baselineDelta >= threshold * 0.65).
  *
- * Absorbe derivas de autoexposición y sombras lentas sin quedarse enganchado,
- * preservando picos nítidos ante el paso rápido de coches 1:43.
+ * Absorbe derivas de autoexposición y sombras lentas sin absorber coches
+ * detenidos en boxes, preservando picos nítidos ante el paso rápido de coches 1:43.
  */
 export class LaneBackgroundModel {
   private readonly alpha: number;
   private readonly maxFrameDeltaForAdapt: number;
+  private readonly occupancyThresholdRatio: number;
   private autoAdapt: boolean;
 
   private pixelCount = 0;
@@ -38,19 +43,23 @@ export class LaneBackgroundModel {
   private prevFrameRgb: Float32Array | null = null;
 
   constructor(config: BackgroundModelConfig = {}) {
-    this.alpha = this.clampAlpha(config.alpha ?? DEFAULT_EMA_ALPHA);
+    this.alpha = this.clampUnitRatio(config.alpha, DEFAULT_EMA_ALPHA);
     this.maxFrameDeltaForAdapt = Math.max(
       0,
       config.maxFrameDeltaForAdapt ?? DEFAULT_MAX_FRAME_DELTA_FOR_ADAPT
     );
+    this.occupancyThresholdRatio = this.clampUnitRatio(
+      config.occupancyThresholdRatio,
+      DEFAULT_OCCUPANCY_THRESHOLD_RATIO
+    );
     this.autoAdapt = config.autoAdapt ?? true;
   }
 
-  private clampAlpha(alpha: number): number {
-    if (!Number.isFinite(alpha)) {
-      return DEFAULT_EMA_ALPHA;
+  private clampUnitRatio(value: number | undefined, fallback: number): number {
+    if (value === undefined || !Number.isFinite(value)) {
+      return fallback;
     }
-    return Math.min(1, Math.max(0, alpha));
+    return Math.min(1, Math.max(0, value));
   }
 
   public isAutoAdaptEnabled(): boolean {
@@ -100,11 +109,16 @@ export class LaneBackgroundModel {
   /**
    * Evalúa un nuevo fotograma RGBA de la ROI:
    * 1. Calcula baselineDelta (vs baseline) y frameDelta (vs frame anterior).
-   * 2. Si autoAdapt está activo y frameDelta < maxFrameDeltaForAdapt, actualiza
-   *    suavemente el baseline mediante EMA: baseline[i] = baseline[i] * (1 - alpha) + current[i] * alpha.
+   * 2. Si autoAdapt está activo, aplica EMA ÚNICAMENTE cuando:
+   *    - frameDelta < maxFrameDeltaForAdapt (imagen estable), Y
+   *    - baselineDelta < threshold * occupancyThresholdRatio (carril libre, si se proporciona threshold).
    * 3. Guarda el fotograma actual como prevFrameRgb para el siguiente ciclo.
    */
-  public evaluate(rgba: Uint8ClampedArray, pixelCount: number): FrameEvaluation {
+  public evaluate(
+    rgba: Uint8ClampedArray,
+    pixelCount: number,
+    threshold?: number
+  ): FrameEvaluation {
     const rgbLength = pixelCount * 3;
     if (pixelCount <= 0 || rgba.length < pixelCount * 4) {
       return {
@@ -164,7 +178,12 @@ export class LaneBackgroundModel {
     const denom = 3 * pixelCount;
     const baselineDelta = baselineDiffSum / denom;
     const frameDelta = frameDiffSum / denom;
-    const shouldAdapt = this.autoAdapt && frameDelta < this.maxFrameDeltaForAdapt;
+    const isLaneClear =
+      threshold === undefined || !Number.isFinite(threshold)
+        ? true
+        : baselineDelta < Math.max(0, threshold) * this.occupancyThresholdRatio;
+    const shouldAdapt =
+      this.autoAdapt && frameDelta < this.maxFrameDeltaForAdapt && isLaneClear;
 
     if (shouldAdapt) {
       const retain = 1 - this.alpha;

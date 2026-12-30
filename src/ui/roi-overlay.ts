@@ -91,6 +91,7 @@ export class RoiOverlay {
 
   private readonly frameGuide: HTMLDivElement;
   private readonly boxes: Record<LaneId, HTMLDivElement>;
+  private readonly pitBadges: Record<LaneId, HTMLSpanElement>;
   private readonly flashTimers: Record<LaneId, number | null> = { 1: null, 2: null };
 
   private rois: LaneRois;
@@ -118,6 +119,11 @@ export class RoiOverlay {
     this.frameGuide = document.createElement('div');
     this.frameGuide.className = 'roi-video-frame';
     this.container.appendChild(this.frameGuide);
+
+    this.pitBadges = {
+      1: this.createPitBadge(),
+      2: this.createPitBadge(),
+    };
 
     this.boxes = {
       1: this.createLaneBox(1),
@@ -184,6 +190,11 @@ export class RoiOverlay {
     }, 260);
   }
 
+  public setLaneInPit(lane: LaneId, inPit: boolean): void {
+    this.boxes[lane].classList.toggle('is-in-pit', inPit);
+    this.pitBadges[lane].hidden = !inPit;
+  }
+
   public destroy(): void {
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -202,6 +213,14 @@ export class RoiOverlay {
     }
   }
 
+  private createPitBadge(): HTMLSpanElement {
+    const badge = document.createElement('span');
+    badge.className = 'roi-pit-badge';
+    badge.textContent = 'PIT';
+    badge.hidden = true;
+    return badge;
+  }
+
   private createLaneBox(lane: LaneId): HTMLDivElement {
     const box = document.createElement('div');
     box.className = `roi-box roi-lane-${lane}`;
@@ -213,6 +232,8 @@ export class RoiOverlay {
     label.className = 'roi-label';
     label.textContent = `C${lane}`;
     box.appendChild(label);
+
+    box.appendChild(this.pitBadges[lane]);
 
     const handle = document.createElement('div');
     handle.className = 'roi-resize-handle';

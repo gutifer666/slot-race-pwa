@@ -82,6 +82,20 @@ export class WebRtcSensorClient {
           signalStrength: Math.round(event.signal * 10) / 10,
         });
       }),
+      this.sensor.onPitEnter((event) => {
+        this.sendMessage({
+          type: 'PIT_ENTER',
+          lane: event.lane,
+          timestampMs: event.timestampMs,
+        });
+      }),
+      this.sensor.onPitExit((event) => {
+        this.sendMessage({
+          type: 'PIT_EXIT',
+          lane: event.lane,
+          timestampMs: event.timestampMs,
+        });
+      }),
       this.sensor.onSignal((reading) => {
         this.latestSignals[reading.lane] = reading.value;
       }),
@@ -164,6 +178,9 @@ export class WebRtcSensorClient {
       threshold: filterConfig.threshold,
       cooldownMs: filterConfig.cooldownMs,
       autoAdapt: this.sensor.isAutoAdaptEnabled(),
+      pitHoldMs: filterConfig.pitHoldMs,
+      inPit1: this.sensor.isRunning() && this.sensor.isLaneInPit(1),
+      inPit2: this.sensor.isRunning() && this.sensor.isLaneInPit(2),
     });
   }
 
@@ -263,6 +280,7 @@ export class WebRtcSensorClient {
           ...(cmd.threshold !== undefined ? { threshold: cmd.threshold } : {}),
           ...(cmd.cooldownMs !== undefined ? { cooldownMs: cmd.cooldownMs } : {}),
           ...(cmd.autoAdapt !== undefined ? { autoAdapt: cmd.autoAdapt } : {}),
+          ...(cmd.pitHoldMs !== undefined ? { pitHoldMs: cmd.pitHoldMs } : {}),
         });
         this.flushTelemetryNow();
         return;

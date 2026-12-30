@@ -2,6 +2,13 @@ import QRCode from 'qrcode';
 import { OpticalSensor } from '../adapters/optical-sensor';
 import { WebRtcPanelHost } from '../adapters/webrtc-panel-host';
 import { RaceAudio } from '../audio/race-audio';
+import {
+  DEFAULT_FUEL_CONFIG,
+  sanitizeFuelConfig,
+  type FuelConfig,
+  type FuelDomainEvent,
+  type FuelEmptyRule,
+} from '../core/fuel-model';
 import { LapFilter } from '../core/lap-filter';
 import type { CalibrationStateMessage } from '../core/protocol';
 import {
@@ -17,6 +24,7 @@ import {
   type LaneId,
   type LanePassEvent,
   type LaneSignalReading,
+  type PitEvent,
   type SensorConnectionState,
   type SensorMetrics,
   type SensorPort,
@@ -26,7 +34,10 @@ import {
 import { RoiOverlay } from './roi-overlay';
 import {
   DEFAULT_SENSOR_COOLDOWN_MS,
+  DEFAULT_SENSOR_PIT_HOLD_MS,
   DEFAULT_SENSOR_THRESHOLD,
+  PIT_HOLD_MAX_MS,
+  PIT_HOLD_MIN_MS,
   loadSensorConfig,
   saveSensorConfig,
   type PersistedSensorConfig,
@@ -45,6 +56,8 @@ interface PersistedPanelConfig {
   laneNames: Record<LaneId, string>;
   soundEnabled: boolean;
   voiceEnabled: boolean;
+  fuel: FuelConfig;
+  pitHoldMs: number;
   roomCode?: string;
 }
 
@@ -52,6 +65,7 @@ const PANEL_STORAGE_KEY = 'slot-race-pwa:panel-config:v1';
 const LAP_PRESETS = [5, 10, 15, 30] as const;
 const F1_LIGHT_COUNT = 5;
 const F1_LIGHT_STEP_MS = 1000;
+const FUEL_UI_RENDER_INTERVAL_MS = 66; // ~15 Hz
 
 const DEFAULT_PANEL_CONFIG: PersistedPanelConfig = {
   sessionMode: 'RACE',
@@ -63,6 +77,8 @@ const DEFAULT_PANEL_CONFIG: PersistedPanelConfig = {
   },
   soundEnabled: true,
   voiceEnabled: true,
+  fuel: { ...DEFAULT_FUEL_CONFIG },
+  pitHoldMs: DEFAULT_SENSOR_PIT_HOLD_MS,
 };
 
 function loadPanelConfig(): PersistedPanelConfig {
@@ -100,6 +116,11 @@ function loadPanelConfig(): PersistedPanelConfig {
         typeof parsed.voiceEnabled === 'boolean'
           ? parsed.voiceEnabled
           : DEFAULT_PANEL_CONFIG.voiceEnabled,
+      fuel: sanitizeFuelConfig(parsed.fuel, DEFAULT_FUEL_CONFIG),
+      pitHoldMs:
+        typeof parsed.pitHoldMs === 'number' && Number.isFinite(parsed.pitHoldMs)
+          ? Math.round(Math.min(PIT_HOLD_MAX_MS, Math.max(PIT_HOLD_MIN_MS, parsed.pitHoldMs)))
+          : DEFAULT_PANEL_CONFIG.pitHoldMs,
       roomCode: typeof parsed.roomCode === 'string' ? parsed.roomCode : undefined,
     };
   } catch {
@@ -259,7 +280,20 @@ export class RacePanelView {
   private readonly outputThreshold: HTMLOutputElement;
   private readonly sliderCooldown: HTMLInputElement;
   private readonly outputCooldown: HTMLOutputElement;
+  private readonly sliderPitHold: HTMLInputElement;
+  private readonly outputPitHold: HTMLOutputElement;
   private readonly sensorSyncNoteEl: HTMLParagraphElement;
+
+  // Ajustes de Combustible y Boxes
+  private readonly toggleFuelEnabled: HTMLInputElement;
+  private readonly toggleFuelPractice: HTMLInputElement;
+  private readonly sliderFuelAutonomy: HTMLInputElement;
+  private readonly outputFuelAutonomy: HTMLOutputElement;
+  private readonly sliderFuelRefuelSec: HTMLInputElement;
+  private readonly outputFuelRefuelSec: HTMLOutputElement;
+  private readonly toggleFuelPartial: HTMLInputElement;
+  private readonly toggleFuelPace: HTMLInputElement;
+  private readonly selectFuelEmptyRule: HTMLSelectElement;
 
   private readonly laneUi: Record<
     LaneId,
@@ -268,6 +302,7 @@ export class RacePanelView {
       position: HTMLElement;
       name: HTMLElement;
       gap: HTMLElement;
+      dnfBadge: HTMLElement;
       laps: HTMLElement;
       lapsTarget: HTMLElement;
       lastLap: HTMLElement;
@@ -275,10 +310,18 @@ export class RacePanelView {
       bestLap: HTMLElement;
       bestLapCard: HTMLElement;
       vrBadge: HTMLElement;
+      fuelBlock: HTMLElement;
+      fuelText: HTMLElement;
+      pitCount: HTMLElement;
+      fuelMeter: HTMLElement;
+      fuelBar: HTMLElement;
+      pitBanner: HTMLElement;
+      noFuelFlash: HTMLElement;
       signalBar: HTMLElement;
       signalThreshold: HTMLElement;
       signalText: HTMLElement;
       flashTimer: number | null;
+      noFuelTimer: number | null;
     }
   >;
 
@@ -294,6 +337,8 @@ export class RacePanelView {
   private localCalibTimerId: number | null = null;
   private countdownTimerIds: number[] = [];
   private lightsOutBannerTimerId: number | null = null;
+  private fuelRafId: number | null = null;
+  private lastFuelRenderAtMs = 0;
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private destroyed = false;
 
@@ -318,12 +363,14 @@ export class RacePanelView {
         threshold: this.localPersistedSensorConfig.threshold,
         cooldownMs: this.localPersistedSensorConfig.cooldownMs,
         autoAdapt: this.localPersistedSensorConfig.autoAdaptLight,
+        pitHoldMs: this.localPersistedSensorConfig.pitHoldMs,
       };
     } else {
       this.sensorConfig = {
         threshold: DEFAULT_SENSOR_THRESHOLD,
         cooldownMs: DEFAULT_SENSOR_COOLDOWN_MS,
         autoAdapt: true,
+        pitHoldMs: this.panelConfig.pitHoldMs,
       };
     }
 
@@ -333,6 +380,7 @@ export class RacePanelView {
       startGraceMs: Math.max(400, this.sensorConfig.cooldownMs),
       trackLengthMeters: this.panelConfig.trackLengthMeters,
       laneNames: this.panelConfig.laneNames,
+      fuel: this.panelConfig.fuel,
     });
 
     this.audio = new RaceAudio({
@@ -391,7 +439,19 @@ export class RacePanelView {
     this.outputThreshold = this.q<HTMLOutputElement>('#setting-threshold-out');
     this.sliderCooldown = this.q<HTMLInputElement>('#setting-cooldown');
     this.outputCooldown = this.q<HTMLOutputElement>('#setting-cooldown-out');
+    this.sliderPitHold = this.q<HTMLInputElement>('#setting-pit-hold');
+    this.outputPitHold = this.q<HTMLOutputElement>('#setting-pit-hold-out');
     this.sensorSyncNoteEl = this.q<HTMLParagraphElement>('#setting-sensor-note');
+
+    this.toggleFuelEnabled = this.q<HTMLInputElement>('#setting-fuel-enabled');
+    this.toggleFuelPractice = this.q<HTMLInputElement>('#setting-fuel-practice');
+    this.sliderFuelAutonomy = this.q<HTMLInputElement>('#setting-fuel-autonomy');
+    this.outputFuelAutonomy = this.q<HTMLOutputElement>('#setting-fuel-autonomy-out');
+    this.sliderFuelRefuelSec = this.q<HTMLInputElement>('#setting-fuel-refuel-sec');
+    this.outputFuelRefuelSec = this.q<HTMLOutputElement>('#setting-fuel-refuel-sec-out');
+    this.toggleFuelPartial = this.q<HTMLInputElement>('#setting-fuel-partial');
+    this.toggleFuelPace = this.q<HTMLInputElement>('#setting-fuel-pace');
+    this.selectFuelEmptyRule = this.q<HTMLSelectElement>('#setting-fuel-empty-rule');
 
     this.laneUi = {
       1: this.bindLaneCard(1),
@@ -410,6 +470,7 @@ export class RacePanelView {
       this.localLapFilter = new LapFilter({
         threshold: localCfg.threshold,
         cooldownMs: localCfg.cooldownMs,
+        pitHoldMs: localCfg.pitHoldMs,
       });
       this.localSensor = new OpticalSensor({
         videoElement: this.localVideoEl!,
@@ -656,6 +717,65 @@ export class RacePanelView {
             </section>
 
             <section class="settings-group">
+              <h2>Combustible y Boxes</h2>
+              <label class="toggle-row" for="setting-fuel-enabled">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Simulación de combustible</span>
+                  <span class="toggle-hint">Consumo por vuelta y repostaje deteniéndose sobre la ROI</span>
+                </span>
+                <input id="setting-fuel-enabled" class="toggle-switch" type="checkbox" role="switch" checked />
+              </label>
+
+              <label class="toggle-row" for="setting-fuel-practice">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Activar también en Práctica libre</span>
+                  <span class="toggle-hint">Útil para entrenar paradas en boxes sin límite de vueltas</span>
+                </span>
+                <input id="setting-fuel-practice" class="toggle-switch" type="checkbox" role="switch" />
+              </label>
+
+              <div class="slider-group">
+                <div class="slider-header">
+                  <label for="setting-fuel-autonomy">Autonomía del depósito</label>
+                  <output id="setting-fuel-autonomy-out" for="setting-fuel-autonomy">6 vueltas</output>
+                </div>
+                <input id="setting-fuel-autonomy" type="range" min="3" max="30" step="1" value="6" />
+              </div>
+
+              <div class="slider-group">
+                <div class="slider-header">
+                  <label for="setting-fuel-refuel-sec">Tiempo de llenado completo (0–100 %)</label>
+                  <output id="setting-fuel-refuel-sec-out" for="setting-fuel-refuel-sec">5.0 s</output>
+                </div>
+                <input id="setting-fuel-refuel-sec" type="range" min="2" max="12" step="0.5" value="5" />
+              </div>
+
+              <label class="toggle-row" for="setting-fuel-partial">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Permitir repostaje parcial</span>
+                  <span class="toggle-hint">Si está desactivado, salir antes del 100 % anula la recarga</span>
+                </span>
+                <input id="setting-fuel-partial" class="toggle-switch" type="checkbox" role="switch" checked />
+              </label>
+
+              <label class="toggle-row" for="setting-fuel-pace">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Consumo según ritmo (0.8× – 1.2×)</span>
+                  <span class="toggle-hint">Más rápido consume algo más; rodar suave ahorra combustible</span>
+                </span>
+                <input id="setting-fuel-pace" class="toggle-switch" type="checkbox" role="switch" />
+              </label>
+
+              <label class="field">
+                <span>Regla con depósito vacío</span>
+                <select id="setting-fuel-empty-rule" class="field-select">
+                  <option value="IGNORE_LAPS">Ignorar vueltas hasta repostar</option>
+                  <option value="DNF">Abandono inmediato (DNF)</option>
+                </select>
+              </label>
+            </section>
+
+            <section class="settings-group">
               <h2>Sensor Óptico ${isRemote ? '(Control Remoto)' : '(Local)'}</h2>
               <p id="setting-sensor-note" class="settings-note">
                 ${
@@ -687,6 +807,14 @@ export class RacePanelView {
                 </div>
                 <input id="setting-cooldown" type="range" min="500" max="10000" step="100" value="2500" />
               </div>
+
+              <div class="slider-group">
+                <div class="slider-header">
+                  <label for="setting-pit-hold">Detección de parada en boxes (pitHoldMs)</label>
+                  <output id="setting-pit-hold-out" for="setting-pit-hold">600 ms (0.60 s)</output>
+                </div>
+                <input id="setting-pit-hold" type="range" min="300" max="1500" step="50" value="600" />
+              </div>
             </section>
           </div>
           <div class="dialog-footer">
@@ -710,7 +838,10 @@ export class RacePanelView {
               <h2 id="race-lane-${lane}-name" class="race-driver-name">Carril ${lane}</h2>
             </div>
           </div>
-          <span id="race-lane-${lane}-gap" class="race-gap-badge">En parrilla</span>
+          <div class="race-top-badges">
+            <span id="race-lane-${lane}-dnf-badge" class="race-dnf-badge" hidden>ABANDONO (DNF)</span>
+            <span id="race-lane-${lane}-gap" class="race-gap-badge">En parrilla</span>
+          </div>
         </div>
 
         <div class="race-lap-hero">
@@ -734,6 +865,28 @@ export class RacePanelView {
               <span id="race-lane-${lane}-vr" class="vr-badge" hidden>VR</span>
             </div>
             <span id="race-lane-${lane}-best" class="race-time-value">--.-- s</span>
+          </div>
+        </div>
+
+        <div id="race-lane-${lane}-fuel-block" class="race-fuel-block">
+          <div class="race-fuel-header">
+            <span id="race-lane-${lane}-fuel-text" class="race-fuel-text">100 % · ~6.0 vtas</span>
+            <span id="race-lane-${lane}-pit-count" class="race-pit-count">Boxes: 0</span>
+          </div>
+          <div
+            id="race-lane-${lane}-fuel-meter"
+            class="fuel-meter-track"
+            role="meter"
+            aria-label="Combustible Carril ${lane}"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="100"
+          >
+            <div id="race-lane-${lane}-fuel-bar" class="fuel-meter-fill fuel-level-high"></div>
+          </div>
+          <div id="race-lane-${lane}-pit-banner" class="race-pit-banner" role="status" aria-live="polite" hidden></div>
+          <div id="race-lane-${lane}-nofuel-flash" class="race-nofuel-flash" role="status" aria-live="assertive" hidden>
+            SIN GASOLINA
           </div>
         </div>
 
@@ -765,6 +918,7 @@ export class RacePanelView {
       position: this.q<HTMLElement>(`#race-lane-${lane}-pos`),
       name: this.q<HTMLElement>(`#race-lane-${lane}-name`),
       gap: this.q<HTMLElement>(`#race-lane-${lane}-gap`),
+      dnfBadge: this.q<HTMLElement>(`#race-lane-${lane}-dnf-badge`),
       laps: this.q<HTMLElement>(`#race-lane-${lane}-laps`),
       lapsTarget: this.q<HTMLElement>(`#race-lane-${lane}-laps-target`),
       lastLap: this.q<HTMLElement>(`#race-lane-${lane}-last`),
@@ -772,10 +926,18 @@ export class RacePanelView {
       bestLap: this.q<HTMLElement>(`#race-lane-${lane}-best`),
       bestLapCard: this.q<HTMLElement>(`#race-lane-${lane}-best-box`),
       vrBadge: this.q<HTMLElement>(`#race-lane-${lane}-vr`),
+      fuelBlock: this.q<HTMLElement>(`#race-lane-${lane}-fuel-block`),
+      fuelText: this.q<HTMLElement>(`#race-lane-${lane}-fuel-text`),
+      pitCount: this.q<HTMLElement>(`#race-lane-${lane}-pit-count`),
+      fuelMeter: this.q<HTMLElement>(`#race-lane-${lane}-fuel-meter`),
+      fuelBar: this.q<HTMLElement>(`#race-lane-${lane}-fuel-bar`),
+      pitBanner: this.q<HTMLElement>(`#race-lane-${lane}-pit-banner`),
+      noFuelFlash: this.q<HTMLElement>(`#race-lane-${lane}-nofuel-flash`),
       signalBar: this.q<HTMLElement>(`#race-lane-${lane}-signal-bar`),
       signalThreshold: this.q<HTMLElement>(`#race-lane-${lane}-signal-threshold`),
       signalText: this.q<HTMLElement>(`#race-lane-${lane}-signal-text`),
       flashTimer: null as number | null,
+      noFuelTimer: null as number | null,
     };
   }
 
@@ -799,6 +961,12 @@ export class RacePanelView {
     this.unsubscribes.push(
       this.sensorPort.onPass((event) => {
         this.handleLanePass(event);
+      }),
+      this.sensorPort.onPitEnter((event) => {
+        this.handlePitEnter(event);
+      }),
+      this.sensorPort.onPitExit((event) => {
+        this.handlePitExit(event);
       }),
       this.sensorPort.onSignal((reading) => {
         this.handleSignalReading(reading);
@@ -836,6 +1004,7 @@ export class RacePanelView {
         }),
         this.host.onRemoteConfig((remoteCfg) => {
           this.sensorConfig = remoteCfg;
+          this.panelConfig.pitHoldMs = remoteCfg.pitHoldMs;
           this.engine.updateConfig({
             startGraceMs: Math.max(400, remoteCfg.cooldownMs),
           });
@@ -1012,6 +1181,61 @@ export class RacePanelView {
       this.outputCooldown.textContent = `${cooldownMs} ms (${(cooldownMs / 1000).toFixed(1)} s)`;
       this.pushSensorConfigChange({ cooldownMs });
     });
+
+    this.sliderPitHold.addEventListener('input', () => {
+      const pitHoldMs = Math.round(Number(this.sliderPitHold.value));
+      updateRangeProgressVar(this.sliderPitHold);
+      this.outputPitHold.textContent = `${pitHoldMs} ms (${(pitHoldMs / 1000).toFixed(2)} s)`;
+      this.panelConfig.pitHoldMs = pitHoldMs;
+      savePanelConfig(this.panelConfig);
+      this.pushSensorConfigChange({ pitHoldMs });
+    });
+
+    // Ajustes de Combustible y Boxes
+    const updateFuelSetting = (partial: Partial<FuelConfig>): void => {
+      this.panelConfig.fuel = sanitizeFuelConfig(partial, this.panelConfig.fuel);
+      savePanelConfig(this.panelConfig);
+      const snap = this.engine.updateConfig({ fuel: this.panelConfig.fuel });
+      this.syncFuelSettingsControls();
+      this.renderRaceSnapshot(snap);
+      this.syncRefuelAudio(snap);
+    };
+
+    this.toggleFuelEnabled.addEventListener('change', () => {
+      updateFuelSetting({ enabled: this.toggleFuelEnabled.checked });
+    });
+
+    this.toggleFuelPractice.addEventListener('change', () => {
+      updateFuelSetting({ enabledInPractice: this.toggleFuelPractice.checked });
+    });
+
+    this.sliderFuelAutonomy.addEventListener('input', () => {
+      const autonomyLaps = Math.round(Number(this.sliderFuelAutonomy.value));
+      updateRangeProgressVar(this.sliderFuelAutonomy);
+      this.outputFuelAutonomy.textContent = `${autonomyLaps} vueltas`;
+      updateFuelSetting({ autonomyLaps });
+    });
+
+    this.sliderFuelRefuelSec.addEventListener('input', () => {
+      const fullRefuelTimeSec = Number(this.sliderFuelRefuelSec.value);
+      updateRangeProgressVar(this.sliderFuelRefuelSec);
+      this.outputFuelRefuelSec.textContent = `${fullRefuelTimeSec.toFixed(1)} s`;
+      updateFuelSetting({ fullRefuelTimeSec });
+    });
+
+    this.toggleFuelPartial.addEventListener('change', () => {
+      updateFuelSetting({ allowPartialRefuel: this.toggleFuelPartial.checked });
+    });
+
+    this.toggleFuelPace.addEventListener('change', () => {
+      updateFuelSetting({ paceConsumptionEnabled: this.toggleFuelPace.checked });
+    });
+
+    this.selectFuelEmptyRule.addEventListener('change', () => {
+      const emptyRule: FuelEmptyRule =
+        this.selectFuelEmptyRule.value === 'DNF' ? 'DNF' : 'IGNORE_LAPS';
+      updateFuelSetting({ emptyRule });
+    });
   }
 
   private pushSensorConfigChange(partial: Partial<SensorRuntimeConfig>): void {
@@ -1038,6 +1262,10 @@ export class RacePanelView {
       if (partial.cooldownMs !== undefined) {
         this.localSensor.updateFilterConfig({ cooldownMs: partial.cooldownMs });
         this.localPersistedSensorConfig.cooldownMs = partial.cooldownMs;
+      }
+      if (partial.pitHoldMs !== undefined) {
+        this.localSensor.updateFilterConfig({ pitHoldMs: partial.pitHoldMs });
+        this.localPersistedSensorConfig.pitHoldMs = partial.pitHoldMs;
       }
       if (partial.autoAdapt !== undefined) {
         this.localSensor.setAutoAdapt(partial.autoAdapt);
@@ -1086,6 +1314,7 @@ export class RacePanelView {
       this.lightsBarEl.classList.remove('is-red-flag', 'is-countdown');
       this.lightsBarEl.classList.add('is-green');
       this.renderRaceSnapshot(this.engine.getSnapshot());
+      this.startFuelLoop();
       return;
     }
 
@@ -1131,6 +1360,7 @@ export class RacePanelView {
       this.engine.startRace(this.getSensorNowMs());
       this.audio.playLightsOut();
       this.renderRaceSnapshot(this.engine.getSnapshot());
+      this.startFuelLoop();
 
       this.lightsOutBannerTimerId = window.setTimeout(() => {
         if (this.engine.getStatus() === 'RUNNING') {
@@ -1146,6 +1376,7 @@ export class RacePanelView {
   private handleRedFlagClick(): void {
     const status = this.engine.getStatus();
     if (status === 'RUNNING') {
+      this.stopFuelLoop();
       this.engine.pause(this.getSensorNowMs());
       this.audio.playRedFlag();
       this.lightsBarEl.classList.remove('is-green');
@@ -1159,10 +1390,12 @@ export class RacePanelView {
       this.lightsBarEl.classList.add('is-green');
       this.raceStateBannerEl.textContent = 'Bandera verde · Carrera reanudada';
       this.renderRaceSnapshot(this.engine.getSnapshot());
+      this.startFuelLoop();
     }
   }
 
   private resetRace(): void {
+    this.stopFuelLoop();
     this.cancelCountdownTimers();
     this.clearF1Lights();
     this.audio.cancelSpeech();
@@ -1172,12 +1405,151 @@ export class RacePanelView {
     this.raceStateBannerEl.textContent =
       this.panelConfig.sessionMode === 'RACE' ? 'Listo para la salida' : 'Listo para práctica libre';
     this.podiumSectionEl.hidden = true;
+    for (const lane of LANE_IDS) {
+      this.laneUi[lane].noFuelFlash.hidden = true;
+      this.localRoiOverlay?.setLaneInPit(lane, false);
+    }
     this.renderRaceSnapshot(snap);
+  }
+
+  private handlePitEnter(event: PitEvent): void {
+    this.localRoiOverlay?.setLaneInPit(event.lane, true);
+    const res = this.engine.registerPitEnter(event);
+    this.handleFuelEvents(res.events, res.snapshot);
+    this.renderFuelSnapshot(res.snapshot);
+    this.syncRefuelAudio(res.snapshot);
+  }
+
+  private handlePitExit(event: PitEvent): void {
+    this.localRoiOverlay?.setLaneInPit(event.lane, false);
+    const res = this.engine.registerPitExit(event);
+    this.handleFuelEvents(res.events, res.snapshot);
+    this.renderFuelSnapshot(res.snapshot);
+    this.syncRefuelAudio(res.snapshot);
+  }
+
+  private startFuelLoop(): void {
+    this.stopFuelLoop();
+    this.lastFuelRenderAtMs = 0;
+
+    const step = (frameNowMs: number): void => {
+      if (this.destroyed || this.engine.getStatus() !== 'RUNNING') {
+        this.stopFuelLoop();
+        return;
+      }
+
+      const tickResult = this.engine.tick(this.getSensorNowMs());
+      const hasEvents = tickResult.events.length > 0;
+      if (hasEvents) {
+        this.handleFuelEvents(tickResult.events, tickResult.snapshot);
+      }
+
+      if (hasEvents || frameNowMs - this.lastFuelRenderAtMs >= FUEL_UI_RENDER_INTERVAL_MS) {
+        this.lastFuelRenderAtMs = frameNowMs;
+        this.renderFuelSnapshot(tickResult.snapshot);
+      }
+
+      this.syncRefuelAudio(tickResult.snapshot);
+      this.fuelRafId = window.requestAnimationFrame(step);
+    };
+
+    this.fuelRafId = window.requestAnimationFrame(step);
+  }
+
+  private stopFuelLoop(): void {
+    if (this.fuelRafId !== null) {
+      window.cancelAnimationFrame(this.fuelRafId);
+      this.fuelRafId = null;
+    }
+    this.audio.stopRefuelLoop();
+  }
+
+  private syncRefuelAudio(snapshot: RaceSnapshot): void {
+    if (!snapshot.fuelActive || snapshot.status !== 'RUNNING') {
+      this.audio.stopRefuelLoop();
+      return;
+    }
+
+    let anyRefueling = false;
+    let highestRefuelingPct = 0;
+
+    for (const lane of LANE_IDS) {
+      const fuel = snapshot.lanes[lane].fuel;
+      if (fuel.inPit && !fuel.isDnf && fuel.fuelPct < 100) {
+        anyRefueling = true;
+        if (fuel.fuelPct > highestRefuelingPct) {
+          highestRefuelingPct = fuel.fuelPct;
+        }
+      }
+    }
+
+    this.audio.updateRefuelLoop(anyRefueling, highestRefuelingPct);
+  }
+
+  private handleFuelEvents(events: readonly FuelDomainEvent[], snapshot: RaceSnapshot): void {
+    for (const event of events) {
+      const driverName = snapshot.lanes[event.lane].name;
+      switch (event.type) {
+        case 'LOW_FUEL':
+          this.audio.playLowFuelAlert();
+          this.audio.announceLowFuel(driverName);
+          break;
+        case 'FUEL_FULL':
+          this.audio.playFuelFull();
+          this.audio.announceFuelFull(driverName);
+          break;
+        case 'INVALID_LAP_NO_FUEL':
+          this.flashNoFuelWarning(event.lane);
+          this.audio.playInvalidLapNoFuel();
+          this.audio.announceInvalidLapNoFuel(driverName);
+          break;
+        case 'DNF_NO_FUEL':
+          this.audio.playDnfNoFuel();
+          this.audio.announceDnfNoFuel(driverName);
+          break;
+        case 'FUEL_EMPTY':
+        case 'PIT_STARTED':
+        case 'PIT_ENDED':
+          break;
+      }
+    }
+  }
+
+  private flashNoFuelWarning(lane: LaneId): void {
+    const ui = this.laneUi[lane];
+    if (ui.noFuelTimer !== null) {
+      window.clearTimeout(ui.noFuelTimer);
+    }
+    ui.noFuelFlash.hidden = false;
+    ui.card.classList.remove('is-nofuel-flash');
+    void ui.card.offsetWidth;
+    ui.card.classList.add('is-nofuel-flash');
+
+    ui.noFuelTimer = window.setTimeout(() => {
+      ui.noFuelFlash.hidden = true;
+      ui.card.classList.remove('is-nofuel-flash');
+      ui.noFuelTimer = null;
+    }, 1700);
   }
 
   private handleLanePass(event: LanePassEvent): void {
     const result = this.engine.registerPass(event);
     if (!result.accepted) {
+      if (result.fuelEvents.length > 0) {
+        this.renderRaceSnapshot(result.snapshot);
+        this.handleFuelEvents(result.fuelEvents, result.snapshot);
+        this.syncRefuelAudio(result.snapshot);
+
+        if (result.isRaceFinished && result.winnerLane) {
+          this.stopFuelLoop();
+          const winnerName = result.snapshot.lanes[result.winnerLane].name;
+          this.lightsBarEl.classList.remove('is-green', 'is-red-flag', 'is-countdown');
+          this.raceStateBannerEl.textContent = `¡Carrera terminada! Gana ${winnerName}`;
+          this.audio.playRaceFinish();
+          this.audio.announceRaceWinner(winnerName);
+          this.renderPodium(result.snapshot);
+        }
+      }
       return;
     }
 
@@ -1187,6 +1559,7 @@ export class RacePanelView {
     const driverName = result.snapshot.lanes[result.lane].name;
 
     if (result.isRaceFinished) {
+      this.stopFuelLoop();
       this.lightsBarEl.classList.remove('is-green', 'is-red-flag', 'is-countdown');
       this.raceStateBannerEl.textContent = `¡Carrera terminada! Gana ${driverName}`;
       this.audio.playRaceFinish();
@@ -1209,6 +1582,10 @@ export class RacePanelView {
 
     if (result.isFinalLap) {
       this.audio.announceFinalLap(driverName);
+    }
+
+    if (result.fuelEvents.length > 0) {
+      this.handleFuelEvents(result.fuelEvents, result.snapshot);
     }
   }
 
@@ -1490,6 +1867,8 @@ export class RacePanelView {
       ui.card.classList.toggle('is-winner-card', isFinished && snapshot.winnerLane === laneId);
     }
 
+    this.renderFuelSnapshot(snapshot);
+
     // Estado de botones principales
     this.startRaceBtn.disabled = isRunning || isCountdown || isPaused;
     this.startRaceBtn.textContent = isCountdown
@@ -1508,6 +1887,59 @@ export class RacePanelView {
     const lockModeControls = isRunning || isCountdown || isPaused;
     this.modeRaceBtn.disabled = lockModeControls;
     this.modePracticeBtn.disabled = lockModeControls;
+  }
+
+  private renderFuelSnapshot(snapshot: RaceSnapshot): void {
+    const fuelActive = snapshot.fuelActive;
+
+    for (const laneId of LANE_IDS) {
+      const lane = snapshot.lanes[laneId];
+      const fuel = lane.fuel;
+      const ui = this.laneUi[laneId];
+
+      ui.fuelBlock.hidden = !fuelActive;
+      ui.dnfBadge.hidden = !(fuelActive && fuel.isDnf);
+      ui.card.classList.toggle('is-dnf-card', fuelActive && fuel.isDnf);
+
+      if (!fuelActive) {
+        ui.card.classList.remove('is-in-pit-refueling', 'is-in-pit-ready');
+        continue;
+      }
+
+      const pctClamped = Math.min(100, Math.max(0, fuel.fuelPct));
+      const pctRounded = Math.round(pctClamped);
+
+      ui.fuelText.textContent = `${pctRounded} % · ~${fuel.estimatedLapsLeft.toFixed(1)} vtas`;
+      ui.pitCount.textContent = `Boxes: ${fuel.pitStopsCount}`;
+      ui.fuelMeter.setAttribute('aria-valuenow', String(pctRounded));
+      ui.fuelBar.style.transform = `scaleX(${(pctClamped / 100).toFixed(4)})`;
+
+      const levelClass =
+        pctClamped > 40
+          ? 'fuel-level-high'
+          : pctClamped >= 20
+            ? 'fuel-level-medium'
+            : 'fuel-level-critical';
+      ui.fuelBar.className = `fuel-meter-fill ${levelClass}`;
+
+      const isRefueling = fuel.inPit && !fuel.isDnf && pctClamped < 100;
+      const isPitReady = fuel.inPit && !fuel.isDnf && pctClamped >= 100;
+
+      ui.card.classList.toggle('is-in-pit-refueling', isRefueling);
+      ui.card.classList.toggle('is-in-pit-ready', isPitReady);
+
+      if (isRefueling) {
+        ui.pitBanner.hidden = false;
+        ui.pitBanner.className = 'race-pit-banner is-refueling';
+        ui.pitBanner.textContent = 'EN BOXES · REPOSTANDO';
+      } else if (isPitReady) {
+        ui.pitBanner.hidden = false;
+        ui.pitBanner.className = 'race-pit-banner is-ready';
+        ui.pitBanner.textContent = '¡LISTO! ¡SAL!';
+      } else {
+        ui.pitBanner.hidden = true;
+      }
+    }
   }
 
   private renderPodium(snapshot: RaceSnapshot): void {
@@ -1532,17 +1964,22 @@ export class RacePanelView {
           ? `+${(second.gapToLeaderMs / 1000).toFixed(2)} s`
           : `${second.laps} vtas`;
 
+    const firstPitInfo = snapshot.fuelActive ? ` · Boxes: ${first.fuel.pitStopsCount}` : '';
+    const secondPitInfo = snapshot.fuelActive ? ` · Boxes: ${second.fuel.pitStopsCount}` : '';
+    const firstDnf = snapshot.fuelActive && first.fuel.isDnf ? ' (DNF)' : '';
+    const secondDnf = snapshot.fuelActive && second.fuel.isDnf ? ' (DNF)' : '';
+
     this.podiumSummaryEl.innerHTML = `
       <div class="podium-row podium-first">
         <span class="podium-rank">1º</span>
-        <strong>${this.escapeHtml(first.name)}</strong>
-        <span>${first.laps} vtas · ${formatTotalMs(first.totalTimeMs)}</span>
+        <strong>${this.escapeHtml(first.name)}${firstDnf}</strong>
+        <span>${first.laps} vtas · ${formatTotalMs(first.totalTimeMs)}${firstPitInfo}</span>
         <span>Mejor: ${formatLapMs(first.bestLapMs)}</span>
       </div>
       <div class="podium-row podium-second">
         <span class="podium-rank">2º</span>
-        <strong>${this.escapeHtml(second.name)}</strong>
-        <span>${secondGap}</span>
+        <strong>${this.escapeHtml(second.name)}${secondDnf}</strong>
+        <span>${secondGap}${secondPitInfo}</span>
         <span>Mejor: ${formatLapMs(second.bestLapMs)}</span>
       </div>
       ${
@@ -1582,7 +2019,24 @@ export class RacePanelView {
     this.inputTrackLength.value = String(this.panelConfig.trackLengthMeters);
     this.toggleSound.checked = this.panelConfig.soundEnabled;
     this.toggleVoice.checked = this.panelConfig.voiceEnabled;
+    this.syncFuelSettingsControls();
     this.syncSensorSlidersFromState();
+  }
+
+  private syncFuelSettingsControls(): void {
+    const fuel = this.panelConfig.fuel;
+    this.toggleFuelEnabled.checked = fuel.enabled;
+    this.toggleFuelPractice.checked = fuel.enabledInPractice;
+    this.toggleFuelPractice.disabled = !fuel.enabled;
+    this.sliderFuelAutonomy.value = String(fuel.autonomyLaps);
+    this.outputFuelAutonomy.textContent = `${fuel.autonomyLaps} vueltas`;
+    this.sliderFuelRefuelSec.value = String(fuel.fullRefuelTimeSec);
+    this.outputFuelRefuelSec.textContent = `${fuel.fullRefuelTimeSec.toFixed(1)} s`;
+    this.toggleFuelPartial.checked = fuel.allowPartialRefuel;
+    this.toggleFuelPace.checked = fuel.paceConsumptionEnabled;
+    this.selectFuelEmptyRule.value = fuel.emptyRule;
+    updateRangeProgressVar(this.sliderFuelAutonomy);
+    updateRangeProgressVar(this.sliderFuelRefuelSec);
   }
 
   private syncSensorSlidersFromState(): void {
@@ -1591,8 +2045,11 @@ export class RacePanelView {
     this.outputThreshold.textContent = String(this.sensorConfig.threshold);
     this.sliderCooldown.value = String(this.sensorConfig.cooldownMs);
     this.outputCooldown.textContent = `${this.sensorConfig.cooldownMs} ms (${(this.sensorConfig.cooldownMs / 1000).toFixed(1)} s)`;
+    this.sliderPitHold.value = String(this.sensorConfig.pitHoldMs);
+    this.outputPitHold.textContent = `${this.sensorConfig.pitHoldMs} ms (${(this.sensorConfig.pitHoldMs / 1000).toFixed(2)} s)`;
     updateRangeProgressVar(this.sliderThreshold);
     updateRangeProgressVar(this.sliderCooldown);
+    updateRangeProgressVar(this.sliderPitHold);
     this.renderMiniThresholdMarks();
 
     if (this.sourceMode === 'remote') {
@@ -1706,6 +2163,7 @@ export class RacePanelView {
   public destroy(): void {
     this.destroyed = true;
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.stopFuelLoop();
     this.cancelCountdownTimers();
     if (this.localCalibTimerId !== null) {
       window.clearTimeout(this.localCalibTimerId);
@@ -1716,6 +2174,10 @@ export class RacePanelView {
       const timer = this.laneUi[lane].flashTimer;
       if (timer !== null) {
         window.clearTimeout(timer);
+      }
+      const noFuelTimer = this.laneUi[lane].noFuelTimer;
+      if (noFuelTimer !== null) {
+        window.clearTimeout(noFuelTimer);
       }
     }
 

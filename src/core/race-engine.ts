@@ -1,4 +1,12 @@
-import { LANE_IDS, type LaneId, type LanePassEvent } from './sensor-port';
+import {
+  DEFAULT_FUEL_CONFIG,
+  FuelModel,
+  type FuelConfig,
+  type FuelConfigInput,
+  type FuelDomainEvent,
+  type LaneFuelState,
+} from './fuel-model';
+import { LANE_IDS, type LaneId, type LanePassEvent, type PitEvent } from './sensor-port';
 
 export type SessionMode = 'RACE' | 'PRACTICE';
 
@@ -7,7 +15,9 @@ export type RaceStatus = 'IDLE' | 'COUNTDOWN' | 'RUNNING' | 'PAUSED' | 'FINISHED
 export type PassRejectReason =
   | 'NOT_RUNNING'
   | 'START_GRACE'
-  | 'NON_MONOTONIC';
+  | 'NON_MONOTONIC'
+  | 'NO_FUEL'
+  | 'DNF';
 
 export interface RaceConfig {
   mode: SessionMode;
@@ -16,6 +26,7 @@ export interface RaceConfig {
   trackLengthMeters: number;
   scaleFactor: number;
   laneNames: Record<LaneId, string>;
+  fuel: FuelConfig;
 }
 
 export interface RaceConfigInput {
@@ -25,6 +36,7 @@ export interface RaceConfigInput {
   trackLengthMeters?: number;
   scaleFactor?: number;
   laneNames?: Partial<Record<LaneId, string>>;
+  fuel?: FuelConfigInput;
 }
 
 export interface LaneRaceSnapshot {
@@ -40,11 +52,13 @@ export interface LaneRaceSnapshot {
   readonly lapsBehind: number;
   readonly avgScaleSpeedKmh: number | null;
   readonly hasStartedFlyingLap: boolean;
+  readonly fuel: LaneFuelState;
 }
 
 export interface RaceSnapshot {
   readonly status: RaceStatus;
   readonly config: Readonly<RaceConfig>;
+  readonly fuelActive: boolean;
   readonly startTimestampMs: number | null;
   readonly winnerLane: LaneId | null;
   readonly sessionFastestLapMs: number | null;
@@ -67,6 +81,12 @@ export interface PassResult {
   readonly isFinalLap: boolean;
   readonly isRaceFinished: boolean;
   readonly winnerLane: LaneId | null;
+  readonly fuelEvents: readonly FuelDomainEvent[];
+  readonly snapshot: RaceSnapshot;
+}
+
+export interface FuelUpdateResult {
+  readonly events: readonly FuelDomainEvent[];
   readonly snapshot: RaceSnapshot;
 }
 
@@ -94,6 +114,7 @@ export const DEFAULT_RACE_CONFIG: RaceConfig = {
     1: 'Carril 1',
     2: 'Carril 2',
   },
+  fuel: { ...DEFAULT_FUEL_CONFIG },
 };
 
 function sanitizePositiveInt(value: number | undefined, fallback: number, min = 1): number {
@@ -119,12 +140,14 @@ function sanitizeLaneName(raw: string | undefined, fallback: string): string {
 }
 
 /**
- * Motor puro de dominio para carreras y práctica libre de 2 carriles.
+ * Motor puro de dominio para carreras y práctica libre de 2 carriles con
+ * simulación determinista de combustible y paradas en boxes.
  * No depende del DOM, red ni temporizadores del navegador: todos los cálculos
  * utilizan marcas temporales explícitas en el reloj único del sensor emisor.
  */
 export class RaceEngine {
   private config: RaceConfig;
+  private readonly fuelModel: FuelModel;
   private status: RaceStatus = 'IDLE';
   private startTimestampMs: number | null = null;
   private pauseStartedAtMs: number | null = null;
@@ -135,6 +158,7 @@ export class RaceEngine {
   private readonly lanes: Record<LaneId, InternalLaneState>;
 
   constructor(initialConfig: RaceConfigInput = {}) {
+    this.fuelModel = new FuelModel(initialConfig.fuel);
     this.config = {
       mode: initialConfig.mode ?? DEFAULT_RACE_CONFIG.mode,
       targetLaps: sanitizePositiveInt(initialConfig.targetLaps, DEFAULT_RACE_CONFIG.targetLaps, 1),
@@ -155,6 +179,7 @@ export class RaceEngine {
         1: sanitizeLaneName(initialConfig.laneNames?.[1], DEFAULT_RACE_CONFIG.laneNames[1]),
         2: sanitizeLaneName(initialConfig.laneNames?.[2], DEFAULT_RACE_CONFIG.laneNames[2]),
       },
+      fuel: { ...this.fuelModel.getConfig() },
     };
 
     this.lanes = {
@@ -178,18 +203,21 @@ export class RaceEngine {
     return this.status;
   }
 
+  public isFuelActive(): boolean {
+    return this.fuelModel.isActiveForMode(this.config.mode);
+  }
+
   public getConfig(): Readonly<RaceConfig> {
     return {
       ...this.config,
       laneNames: { ...this.config.laneNames },
+      fuel: { ...this.fuelModel.getConfig() },
     };
   }
 
   /**
    * Actualiza parámetros de configuración. Los cambios de modo o vueltas objetivo
-   * se aplican libremente en IDLE/FINISHED (o incluso en caliente si se desea;
-   * si en RACE se reduce targetLaps por debajo de las vueltas ya completadas, no
-   * altera retroactivamente la carrera en curso hasta el siguiente paso).
+   * se aplican libremente en IDLE/FINISHED (o incluso en caliente si se desea).
    */
   public updateConfig(partial: RaceConfigInput): RaceSnapshot {
     if (partial.mode !== undefined) {
@@ -227,6 +255,9 @@ export class RaceEngine {
         2: sanitizeLaneName(partial.laneNames[2], this.config.laneNames[2]),
       };
     }
+    if (partial.fuel) {
+      this.config.fuel = { ...this.fuelModel.updateConfig(partial.fuel) };
+    }
 
     return this.getSnapshot();
   }
@@ -254,19 +285,24 @@ export class RaceEngine {
     if (!Number.isFinite(startTimestampMs)) {
       return false;
     }
-    this.clearSessionMetrics();
+    this.clearSessionMetrics(startTimestampMs);
     this.startTimestampMs = startTimestampMs;
     this.status = 'RUNNING';
     return true;
   }
 
   /**
-   * Activa Bandera Roja (`RUNNING` -> `PAUSED`) registrando el instante de pausa.
+   * Activa Bandera Roja (`RUNNING` -> `PAUSED`) registrando el instante de pausa
+   * y congelando el repostaje a partir de ese instante.
    */
   public pause(timestampMs: number): boolean {
     if (this.status !== 'RUNNING' || !Number.isFinite(timestampMs)) {
       return false;
     }
+    if (this.isFuelActive()) {
+      this.fuelModel.tick(timestampMs, 'RUNNING');
+    }
+    this.fuelModel.syncClock(timestampMs);
     this.pauseStartedAtMs = timestampMs;
     this.status = 'PAUSED';
     return true;
@@ -274,7 +310,8 @@ export class RaceEngine {
 
   /**
    * Reanuda tras Bandera Roja (`PAUSED` -> `RUNNING`), descontando la duración
-   * de la pausa de la vuelta en curso para evitar distorsiones de tiempos.
+   * de la pausa de la vuelta en curso y sincronizando el reloj de combustible
+   * para no regalar repostaje durante la pausa.
    */
   public resume(timestampMs: number): boolean {
     if (this.status !== 'PAUSED' || !Number.isFinite(timestampMs)) {
@@ -288,6 +325,7 @@ export class RaceEngine {
       this.lanes[laneId].currentLapPausedMs += pauseDeltaMs;
     }
 
+    this.fuelModel.syncClock(timestampMs);
     this.pauseStartedAtMs = null;
     this.status = 'RUNNING';
     return true;
@@ -303,8 +341,65 @@ export class RaceEngine {
   }
 
   /**
+   * Procesa una entrada en boxes (`PIT_ENTER`) procedente del sensor.
+   */
+  public registerPitEnter(event: PitEvent): FuelUpdateResult {
+    if (!this.isFuelActive() || (this.status !== 'RUNNING' && this.status !== 'PAUSED')) {
+      return {
+        events: [],
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const events = this.fuelModel.onPitEnter(event.lane, event.timestampMs, this.status);
+    return {
+      events,
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  /**
+   * Procesa una salida de boxes (`PIT_EXIT`) procedente del sensor.
+   */
+  public registerPitExit(event: PitEvent): FuelUpdateResult {
+    if (!this.isFuelActive()) {
+      return {
+        events: [],
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const events = this.fuelModel.onPitExit(event.lane, event.timestampMs, this.status);
+    return {
+      events,
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  /**
+   * Avanza el modelo determinista de combustible hasta `nowMs`.
+   * Solo reposta coches en `inPit` cuando el estado es `RUNNING`.
+   */
+  public tick(nowMs: number): FuelUpdateResult {
+    if (!this.isFuelActive()) {
+      this.fuelModel.syncClock(nowMs);
+      return {
+        events: [],
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const events = this.fuelModel.tick(nowMs, this.status);
+    return {
+      events,
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  /**
    * Registra un evento `LANE_PASS` procedente de cualquier `SensorPort`.
    * - Ignora pasos fuera de `RUNNING`.
+   * - Integra validación y consumo de combustible cuando está activo para el modo actual.
    * - En `RACE`: el primer paso tras `GO` completa la vuelta 1 si ha transcurrido
    *   al menos `startGraceMs` (descontando pausas). Las siguientes vueltas usan
    *   estrictamente `timestampMs - lastPassTimestampMs - pausedMs`.
@@ -315,15 +410,20 @@ export class RaceEngine {
     const { lane, timestampMs } = event;
 
     if (this.status !== 'RUNNING' || this.startTimestampMs === null) {
-      return this.buildRejectedResult(lane, 'NOT_RUNNING');
+      return this.buildRejectedResult(lane, 'NOT_RUNNING', []);
     }
 
+    const fuelActive = this.isFuelActive();
     const state = this.lanes[lane];
+
+    if (fuelActive && this.fuelModel.getLaneState(lane).isDnf) {
+      return this.buildRejectedResult(lane, 'DNF', []);
+    }
 
     if (this.config.mode === 'PRACTICE' && state.lastPassTimestampMs === null) {
       const elapsedSinceStart = timestampMs - this.startTimestampMs - state.currentLapPausedMs;
       if (elapsedSinceStart < 0) {
-        return this.buildRejectedResult(lane, 'NON_MONOTONIC');
+        return this.buildRejectedResult(lane, 'NON_MONOTONIC', []);
       }
 
       state.lastPassTimestampMs = timestampMs;
@@ -341,6 +441,7 @@ export class RaceEngine {
         isFinalLap: false,
         isRaceFinished: false,
         winnerLane: null,
+        fuelEvents: [],
         snapshot: this.getSnapshot(),
       };
     }
@@ -351,14 +452,72 @@ export class RaceEngine {
       // Modo RACE, primera vuelta desde el apagado del semáforo (GO)
       const effectiveElapsed = timestampMs - this.startTimestampMs - state.currentLapPausedMs;
       if (effectiveElapsed < this.config.startGraceMs) {
-        return this.buildRejectedResult(lane, 'START_GRACE');
+        return this.buildRejectedResult(lane, 'START_GRACE', []);
       }
       lapTimeMs = effectiveElapsed;
     } else {
       if (timestampMs <= state.lastPassTimestampMs) {
-        return this.buildRejectedResult(lane, 'NON_MONOTONIC');
+        return this.buildRejectedResult(lane, 'NON_MONOTONIC', []);
       }
       lapTimeMs = Math.max(0, timestampMs - state.lastPassTimestampMs - state.currentLapPausedMs);
+    }
+
+    let fuelEvents: readonly FuelDomainEvent[] = [];
+
+    if (fuelActive) {
+      const referenceLapMs = state.bestLapMs ?? this.sessionFastestLapMs;
+      const fuelResult = this.fuelModel.consumeForLap(
+        lane,
+        timestampMs,
+        lapTimeMs,
+        referenceLapMs
+      );
+      fuelEvents = fuelResult.events;
+
+      if (!fuelResult.lapValid) {
+        const laneFuel = this.fuelModel.getLaneState(lane);
+        const reason: PassRejectReason = laneFuel.isDnf ? 'DNF' : 'NO_FUEL';
+
+        // Actualizamos la marca de último paso para que si luego reposta no acumule
+        // una vuelta de 2 minutos distorsionando el tiempo de la siguiente vuelta válida,
+        // solo cuando se trata de IGNORE_LAPS? No: si ignoramos la vuelta sin gasolina,
+        // dejamos intacto el tiempo total/vueltas y actualizamos lastPassTimestampMs para
+        // evitar tiempos negativos o gigantes al reanudar, manteniendo la monotonicidad.
+        if (!laneFuel.isDnf) {
+          state.lastPassTimestampMs = timestampMs;
+          state.currentLapPausedMs = 0;
+        }
+
+        // En RACE con regla DNF: si ambos coches quedan DNF, finaliza la carrera
+        let finishedByDoubleDnf = false;
+        if (
+          this.config.mode === 'RACE' &&
+          laneFuel.isDnf &&
+          this.fuelModel.getLaneState(1).isDnf &&
+          this.fuelModel.getLaneState(2).isDnf
+        ) {
+          this.status = 'FINISHED';
+          this.winnerLane = this.computeStandings()[0];
+          finishedByDoubleDnf = true;
+        }
+
+        return {
+          accepted: false,
+          reason,
+          lane,
+          lapNumber: state.laps,
+          lapTimeMs: null,
+          isFlyingStart: false,
+          isPersonalBest: false,
+          isSessionFastestLap: false,
+          isImprovedSessionRecord: false,
+          isFinalLap: false,
+          isRaceFinished: finishedByDoubleDnf,
+          winnerLane: this.winnerLane,
+          fuelEvents,
+          snapshot: this.getSnapshot(),
+        };
+      }
     }
 
     state.laps += 1;
@@ -405,6 +564,7 @@ export class RaceEngine {
       isFinalLap,
       isRaceFinished,
       winnerLane: this.winnerLane,
+      fuelEvents,
       snapshot: this.getSnapshot(),
     };
   }
@@ -424,13 +584,24 @@ export class RaceEngine {
     }
 
     const laneSnapshots: Record<LaneId, LaneRaceSnapshot> = {
-      1: this.buildLaneSnapshot(1, leaderId === 1 ? 1 : 2, leaderId === 1 ? 0 : trailerGapMs, leaderId === 1 ? 0 : lapsBehind),
-      2: this.buildLaneSnapshot(2, leaderId === 2 ? 1 : 2, leaderId === 2 ? 0 : trailerGapMs, leaderId === 2 ? 0 : lapsBehind),
+      1: this.buildLaneSnapshot(
+        1,
+        leaderId === 1 ? 1 : 2,
+        leaderId === 1 ? 0 : trailerGapMs,
+        leaderId === 1 ? 0 : lapsBehind
+      ),
+      2: this.buildLaneSnapshot(
+        2,
+        leaderId === 2 ? 1 : 2,
+        leaderId === 2 ? 0 : trailerGapMs,
+        leaderId === 2 ? 0 : lapsBehind
+      ),
     };
 
     return {
       status: this.status,
       config: this.getConfig(),
+      fuelActive: this.isFuelActive(),
       startTimestampMs: this.startTimestampMs,
       winnerLane: this.winnerLane,
       sessionFastestLapMs: this.sessionFastestLapMs,
@@ -477,6 +648,7 @@ export class RaceEngine {
       lapsBehind,
       avgScaleSpeedKmh,
       hasStartedFlyingLap: state.lastPassTimestampMs !== null,
+      fuel: this.fuelModel.getLaneState(lane),
     };
   }
 
@@ -499,7 +671,11 @@ export class RaceEngine {
     return [1, 2];
   }
 
-  private buildRejectedResult(lane: LaneId, reason: PassRejectReason): PassResult {
+  private buildRejectedResult(
+    lane: LaneId,
+    reason: PassRejectReason,
+    fuelEvents: readonly FuelDomainEvent[]
+  ): PassResult {
     return {
       accepted: false,
       reason,
@@ -513,11 +689,12 @@ export class RaceEngine {
       isFinalLap: false,
       isRaceFinished: false,
       winnerLane: this.winnerLane,
+      fuelEvents,
       snapshot: this.getSnapshot(),
     };
   }
 
-  private clearSessionMetrics(): void {
+  private clearSessionMetrics(startTimestampMs?: number): void {
     this.startTimestampMs = null;
     this.pauseStartedAtMs = null;
     this.totalPausedMs = 0;
@@ -527,5 +704,6 @@ export class RaceEngine {
     for (const laneId of LANE_IDS) {
       this.lanes[laneId] = this.createEmptyLaneState();
     }
+    this.fuelModel.reset(startTimestampMs);
   }
 }

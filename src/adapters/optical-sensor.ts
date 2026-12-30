@@ -3,12 +3,13 @@ import {
   DEFAULT_MAX_FRAME_DELTA_FOR_ADAPT,
   LaneBackgroundModel,
 } from '../core/background-model';
-import { LapFilter } from '../core/lap-filter';
+import { LapFilter, type LapFilterConfig } from '../core/lap-filter';
 import {
   LANE_IDS,
   type LaneId,
   type LanePassEvent,
   type LaneSignalReading,
+  type PitEvent,
   type SensorMetrics,
   type SensorPort,
   type Unsubscribe,
@@ -87,6 +88,8 @@ export class OpticalSensor implements SensorPort {
   private lastReportedFps = 0;
 
   private readonly passListeners = new Set<(event: LanePassEvent) => void>();
+  private readonly pitEnterListeners = new Set<(event: PitEvent) => void>();
+  private readonly pitExitListeners = new Set<(event: PitEvent) => void>();
   private readonly signalListeners = new Set<(reading: LaneSignalReading) => void>();
   private readonly metricsListeners = new Set<(metrics: SensorMetrics) => void>();
 
@@ -140,22 +143,41 @@ export class OpticalSensor implements SensorPort {
     return this.cloneRois(this.rois);
   }
 
-  public getFilterConfig(): { threshold: number; cooldownMs: number; hysteresisRatio: number } {
+  public getFilterConfig(): Readonly<Required<LapFilterConfig>> {
     return this.lapFilter.getConfig();
   }
 
-  public updateFilterConfig(partial: { threshold?: number; cooldownMs?: number }): void {
+  public updateFilterConfig(partial: Partial<LapFilterConfig>): void {
     this.lapFilter.updateConfig(partial);
   }
 
-  public resetLapFilter(): void {
-    this.lapFilter.reset();
+  public isLaneInPit(lane: LaneId): boolean {
+    return this.lapFilter.getLaneState(lane).isInPit;
+  }
+
+  public resetLapFilter(timestampMs = performance.now()): void {
+    const exits = this.lapFilter.reset(undefined, timestampMs);
+    this.emitPitExits(exits);
   }
 
   public onPass(listener: (event: LanePassEvent) => void): Unsubscribe {
     this.passListeners.add(listener);
     return () => {
       this.passListeners.delete(listener);
+    };
+  }
+
+  public onPitEnter(callback: (event: PitEvent) => void): Unsubscribe {
+    this.pitEnterListeners.add(callback);
+    return () => {
+      this.pitEnterListeners.delete(callback);
+    };
+  }
+
+  public onPitExit(callback: (event: PitEvent) => void): Unsubscribe {
+    this.pitExitListeners.add(callback);
+    return () => {
+      this.pitExitListeners.delete(callback);
     };
   }
 
@@ -258,6 +280,7 @@ export class OpticalSensor implements SensorPort {
 
     this.cleanupStream();
     this.resetBackgroundModels();
+    this.emitPitExits(this.lapFilter.forceClear(undefined, performance.now()));
     this.calibrated = false;
     this.lastReportedFps = 0;
     this.framesInWindow = 0;
@@ -457,12 +480,17 @@ export class OpticalSensor implements SensorPort {
         continue;
       }
 
-      const evaluation = this.backgroundModels[lane].evaluate(pixels, pixelCount);
+      const currentThreshold = this.lapFilter.getConfig().threshold;
+      const evaluation = this.backgroundModels[lane].evaluate(
+        pixels,
+        pixelCount,
+        currentThreshold
+      );
 
       if (evaluation.initializedBaseline) {
-        // Sin calibrar todavía (o tras mover ROI): usamos baseline temporal y desbloqueamos histéresis
+        // Sin calibrar todavía (o tras mover ROI): usamos baseline temporal y devolvemos a CLEAR
         this.calibrated = false;
-        this.lapFilter.processSample(lane, 0, timestampMs);
+        this.emitPitExits(this.lapFilter.forceClear(lane, timestampMs));
         this.emitSignal({
           lane,
           value: 0,
@@ -480,10 +508,21 @@ export class OpticalSensor implements SensorPort {
         isCalibrated: this.calibrated,
       });
 
-      const passEvent = this.lapFilter.processSample(lane, delta, timestampMs);
-      if (passEvent) {
+      const sampleResult = this.lapFilter.evaluateSample(lane, delta, timestampMs);
+      if (sampleResult.passEvent) {
         for (const listener of this.passListeners) {
-          listener(passEvent);
+          listener(sampleResult.passEvent);
+        }
+      }
+      if (sampleResult.pitTransition) {
+        if (sampleResult.pitTransition.type === 'PIT_ENTER') {
+          for (const listener of this.pitEnterListeners) {
+            listener(sampleResult.pitTransition.event);
+          }
+        } else {
+          for (const listener of this.pitExitListeners) {
+            listener(sampleResult.pitTransition.event);
+          }
         }
       }
     }
@@ -549,8 +588,8 @@ export class OpticalSensor implements SensorPort {
         averaged[i] = acc[i] / count;
       }
       this.backgroundModels[lane].setBaseline(averaged, pixelCount, lastFrame ?? undefined);
-      // Desbloquea la histéresis del carril si había quedado enganchada antes de calibrar
-      this.lapFilter.processSample(lane, 0, timestampMs);
+      // Devuelve el carril limpiamente a CLEAR emitiendo PIT_EXIT si estaba en IN_PIT
+      this.emitPitExits(this.lapFilter.forceClear(lane, timestampMs));
     }
 
     this.calibrationSession = null;
@@ -590,6 +629,14 @@ export class OpticalSensor implements SensorPort {
       this.framesInWindow = 0;
       this.fpsWindowStartMs = nowMs;
       this.emitMetrics(fps);
+    }
+  }
+
+  private emitPitExits(exits: readonly PitEvent[]): void {
+    for (const event of exits) {
+      for (const listener of this.pitExitListeners) {
+        listener(event);
+      }
     }
   }
 

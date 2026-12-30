@@ -14,6 +14,14 @@ export interface LanePassEvent {
 }
 
 /**
+ * Evento agnóstico emitido cuando un coche entra o sale de parada en boxes sobre el sensor.
+ */
+export interface PitEvent {
+  readonly lane: LaneId;
+  readonly timestampMs: number;
+}
+
+/**
  * Lectura instantánea de la señal del sensor en un carril (rango normalizado 0..255).
  */
 export interface LaneSignalReading {
@@ -41,6 +49,7 @@ export interface SensorRuntimeConfig {
   readonly threshold: number;
   readonly cooldownMs: number;
   readonly autoAdapt: boolean;
+  readonly pitHoldMs: number;
 }
 
 export type Unsubscribe = () => void;
@@ -55,6 +64,8 @@ export interface SensorPort {
   stop(): void;
   isRunning(): boolean;
   onPass(listener: (event: LanePassEvent) => void): Unsubscribe;
+  onPitEnter(callback: (event: PitEvent) => void): Unsubscribe;
+  onPitExit(callback: (event: PitEvent) => void): Unsubscribe;
   onSignal(listener: (reading: LaneSignalReading) => void): Unsubscribe;
   onMetrics(listener: (metrics: SensorMetrics) => void): Unsubscribe;
   calibrate?(): Promise<void>;

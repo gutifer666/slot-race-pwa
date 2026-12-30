@@ -17,6 +17,18 @@ export interface LanePassMessage {
   readonly signalStrength: number;
 }
 
+export interface PitEnterMessage {
+  readonly type: 'PIT_ENTER';
+  readonly lane: LaneId;
+  readonly timestampMs: number;
+}
+
+export interface PitExitMessage {
+  readonly type: 'PIT_EXIT';
+  readonly lane: LaneId;
+  readonly timestampMs: number;
+}
+
 export interface SensorTelemetryMessage {
   readonly type: 'SENSOR_TELEMETRY';
   readonly fps: number;
@@ -28,6 +40,9 @@ export interface SensorTelemetryMessage {
   readonly threshold: number;
   readonly cooldownMs: number;
   readonly autoAdapt: boolean;
+  readonly pitHoldMs: number;
+  readonly inPit1: boolean;
+  readonly inPit2: boolean;
 }
 
 export interface CalibrationStateMessage {
@@ -44,6 +59,8 @@ export interface PongMessage {
 
 export type SensorToPanelMessage =
   | LanePassMessage
+  | PitEnterMessage
+  | PitExitMessage
   | SensorTelemetryMessage
   | CalibrationStateMessage
   | PongMessage;
@@ -60,6 +77,7 @@ export interface CmdSetConfigMessage {
   readonly threshold?: number;
   readonly cooldownMs?: number;
   readonly autoAdapt?: boolean;
+  readonly pitHoldMs?: number;
 }
 
 export interface PingMessage {
@@ -192,6 +210,10 @@ export function isSensorToPanelMessage(value: unknown): value is SensorToPanelMe
         isFiniteNumber(value.signalStrength)
       );
 
+    case 'PIT_ENTER':
+    case 'PIT_EXIT':
+      return isLaneId(value.lane) && isFiniteNumber(value.timestampMs);
+
     case 'SENSOR_TELEMETRY':
       return (
         isFiniteNumber(value.fps) &&
@@ -202,7 +224,10 @@ export function isSensorToPanelMessage(value: unknown): value is SensorToPanelMe
         isFiniteNumber(value.signal2) &&
         isFiniteNumber(value.threshold) &&
         isFiniteNumber(value.cooldownMs) &&
-        typeof value.autoAdapt === 'boolean'
+        typeof value.autoAdapt === 'boolean' &&
+        isFiniteNumber(value.pitHoldMs) &&
+        typeof value.inPit1 === 'boolean' &&
+        typeof value.inPit2 === 'boolean'
       );
 
     case 'CALIBRATION_STATE':
@@ -233,7 +258,8 @@ export function isPanelToSensorMessage(value: unknown): value is PanelToSensorMe
       return (
         (value.threshold === undefined || isFiniteNumber(value.threshold)) &&
         (value.cooldownMs === undefined || isFiniteNumber(value.cooldownMs)) &&
-        (value.autoAdapt === undefined || typeof value.autoAdapt === 'boolean')
+        (value.autoAdapt === undefined || typeof value.autoAdapt === 'boolean') &&
+        (value.pitHoldMs === undefined || isFiniteNumber(value.pitHoldMs))
       );
 
     case 'PING':

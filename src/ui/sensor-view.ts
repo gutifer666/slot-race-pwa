@@ -6,7 +6,7 @@ import {
 } from '../adapters/optical-sensor';
 import { WebRtcSensorClient } from '../adapters/webrtc-sensor-client';
 import { BeepEngine } from '../audio/beep-engine';
-import { LapFilter } from '../core/lap-filter';
+import { DEFAULT_PIT_HOLD_MS, LapFilter } from '../core/lap-filter';
 import { extractRoomCodeFromPayload, normalizeRoomCode } from '../core/protocol';
 import {
   LANE_IDS,
@@ -29,6 +29,7 @@ export interface SensorViewOptions {
 export interface PersistedSensorConfig {
   threshold: number;
   cooldownMs: number;
+  pitHoldMs: number;
   autoAdaptLight: boolean;
   rois: LaneRois;
 }
@@ -39,10 +40,13 @@ const LAST_ROOM_STORAGE_KEY = 'slot-race-pwa:last-room:v1';
 
 export const DEFAULT_SENSOR_THRESHOLD = 45;
 export const DEFAULT_SENSOR_COOLDOWN_MS = 2500;
+export const DEFAULT_SENSOR_PIT_HOLD_MS = DEFAULT_PIT_HOLD_MS;
 const THRESHOLD_MIN = 5;
 const THRESHOLD_MAX = 150;
 const COOLDOWN_MIN_MS = 500;
 const COOLDOWN_MAX_MS = 10000;
+export const PIT_HOLD_MIN_MS = 300;
+export const PIT_HOLD_MAX_MS = 1500;
 const CALIBRATION_COUNTDOWN_SECONDS = 3;
 const AUTO_RECALIBRATE_DELAY_MS = 1500;
 const QR_SCAN_INTERVAL_MS = 250;
@@ -50,6 +54,7 @@ const QR_SCAN_INTERVAL_MS = 250;
 const DEFAULT_CONFIG: PersistedSensorConfig = {
   threshold: DEFAULT_SENSOR_THRESHOLD,
   cooldownMs: DEFAULT_SENSOR_COOLDOWN_MS,
+  pitHoldMs: DEFAULT_SENSOR_PIT_HOLD_MS,
   autoAdaptLight: true,
   rois: {
     1: { x: 0.2, y: 0.38, width: 0.2, height: 0.24 },
@@ -113,6 +118,14 @@ function parseConfigJson(raw: string, fallbackThreshold: number): PersistedSenso
         COOLDOWN_MIN_MS,
         COOLDOWN_MAX_MS,
         DEFAULT_CONFIG.cooldownMs
+      )
+    ),
+    pitHoldMs: Math.round(
+      clampNumber(
+        Number(parsed.pitHoldMs),
+        PIT_HOLD_MIN_MS,
+        PIT_HOLD_MAX_MS,
+        DEFAULT_CONFIG.pitHoldMs
       )
     ),
     autoAdaptLight:
@@ -236,11 +249,14 @@ export class SensorView {
   private readonly hysteresisOutput: HTMLSpanElement;
   private readonly cooldownSlider: HTMLInputElement;
   private readonly cooldownOutput: HTMLOutputElement;
+  private readonly pitHoldSlider: HTMLInputElement;
+  private readonly pitHoldOutput: HTMLOutputElement;
 
   private readonly laneUi: Record<
     LaneId,
     {
       card: HTMLElement;
+      pitPill: HTMLElement;
       meter: HTMLElement;
       bar: HTMLElement;
       thresholdMark: HTMLElement;
@@ -253,6 +269,7 @@ export class SensorView {
   >;
 
   private lanePeaks: Record<LaneId, number> = { 1: 0, 2: 0 };
+  private laneInPit: Record<LaneId, boolean> = { 1: false, 2: false };
   private isStarting = false;
   private isCalibrating = false;
   private isLowPower = false;
@@ -321,6 +338,8 @@ export class SensorView {
     this.hysteresisOutput = this.q<HTMLSpanElement>('#hysteresis-value');
     this.cooldownSlider = this.q<HTMLInputElement>('#slider-cooldown');
     this.cooldownOutput = this.q<HTMLOutputElement>('#cooldown-value');
+    this.pitHoldSlider = this.q<HTMLInputElement>('#slider-pit-hold');
+    this.pitHoldOutput = this.q<HTMLOutputElement>('#pit-hold-value');
 
     this.laneUi = {
       1: this.bindLaneElements(1),
@@ -330,6 +349,7 @@ export class SensorView {
     this.lapFilter = new LapFilter({
       threshold: this.config.threshold,
       cooldownMs: this.config.cooldownMs,
+      pitHoldMs: this.config.pitHoldMs,
     });
 
     this.beepEngine = new BeepEngine();
@@ -555,6 +575,25 @@ export class SensorView {
                 </div>
               </div>
 
+              <div class="slider-group">
+                <div class="slider-header">
+                  <label for="slider-pit-hold">Detección parada en boxes (pitHoldMs)</label>
+                  <output id="pit-hold-value" for="slider-pit-hold">600 ms (0.6 s)</output>
+                </div>
+                <input
+                  id="slider-pit-hold"
+                  type="range"
+                  min="300"
+                  max="1500"
+                  step="50"
+                  value="600"
+                />
+                <div class="slider-scale" aria-hidden="true">
+                  <span>0.3 s</span>
+                  <span>1.5 s</span>
+                </div>
+              </div>
+
               <div class="utility-actions">
                 <button id="btn-reset" type="button" class="btn btn-ghost">
                   Reiniciar contadores
@@ -588,6 +627,7 @@ export class SensorView {
           <div class="lane-title">
             <span class="lane-dot" aria-hidden="true"></span>
             <h2>Carril ${lane}</h2>
+            <span id="lane-${lane}-pit-pill" class="sensor-pit-pill" hidden>PIT</span>
           </div>
           <div class="lane-metrics">
             <span class="signal-readout">
@@ -629,6 +669,7 @@ export class SensorView {
   private bindLaneElements(lane: LaneId) {
     return {
       card: this.q<HTMLElement>(`#lane-card-${lane}`),
+      pitPill: this.q<HTMLElement>(`#lane-${lane}-pit-pill`),
       meter: this.q<HTMLElement>(`#lane-${lane}-meter`),
       bar: this.q<HTMLElement>(`#lane-${lane}-bar`),
       thresholdMark: this.q<HTMLElement>(`#lane-${lane}-threshold`),
@@ -644,12 +685,15 @@ export class SensorView {
     this.autoAdaptToggle.checked = this.config.autoAdaptLight;
     this.thresholdSlider.value = String(this.config.threshold);
     this.cooldownSlider.value = String(this.config.cooldownMs);
+    this.pitHoldSlider.value = String(this.config.pitHoldMs);
 
     updateRangeProgressVar(this.thresholdSlider);
     updateRangeProgressVar(this.cooldownSlider);
+    updateRangeProgressVar(this.pitHoldSlider);
 
     this.renderThresholdIndicators();
     this.renderCooldownReadout();
+    this.renderPitHoldReadout();
   }
 
   private bindSensorEvents(): void {
@@ -659,6 +703,18 @@ export class SensorView {
       }),
       this.sensor.onPass((event) => {
         this.handleLanePass(event);
+      }),
+      this.sensor.onPitEnter((event) => {
+        this.laneInPit[event.lane] = true;
+        if (!this.isLowPower) {
+          this.renderLanePitIndicator(event.lane, true);
+        }
+      }),
+      this.sensor.onPitExit((event) => {
+        this.laneInPit[event.lane] = false;
+        if (!this.isLowPower) {
+          this.renderLanePitIndicator(event.lane, false);
+        }
       }),
       this.sensor.onMetrics((metrics) => {
         this.handleMetrics(metrics);
@@ -774,6 +830,23 @@ export class SensorView {
       this.lapFilter.updateConfig({ cooldownMs });
       updateRangeProgressVar(this.cooldownSlider);
       this.renderCooldownReadout();
+      saveSensorConfig(this.config);
+      this.webrtcClient.flushTelemetryNow();
+    });
+
+    this.pitHoldSlider.addEventListener('input', () => {
+      const pitHoldMs = Math.round(
+        clampNumber(
+          Number(this.pitHoldSlider.value),
+          PIT_HOLD_MIN_MS,
+          PIT_HOLD_MAX_MS,
+          DEFAULT_SENSOR_PIT_HOLD_MS
+        )
+      );
+      this.config.pitHoldMs = pitHoldMs;
+      this.lapFilter.updateConfig({ pitHoldMs });
+      updateRangeProgressVar(this.pitHoldSlider);
+      this.renderPitHoldReadout();
       saveSensorConfig(this.config);
       this.webrtcClient.flushTelemetryNow();
     });
@@ -1000,6 +1073,13 @@ export class SensorView {
       this.config.cooldownMs = cooldownMs;
       this.lapFilter.updateConfig({ cooldownMs });
     }
+    if (partial.pitHoldMs !== undefined) {
+      const pitHoldMs = Math.round(
+        clampNumber(partial.pitHoldMs, PIT_HOLD_MIN_MS, PIT_HOLD_MAX_MS, this.config.pitHoldMs)
+      );
+      this.config.pitHoldMs = pitHoldMs;
+      this.lapFilter.updateConfig({ pitHoldMs });
+    }
     if (partial.autoAdapt !== undefined) {
       this.config.autoAdaptLight = partial.autoAdapt;
       this.sensor.setAutoAdapt(partial.autoAdapt);
@@ -1162,6 +1242,11 @@ export class SensorView {
       this.lowPowerStatusTimerId = window.setInterval(() => {
         this.updateLowPowerStatusText();
       }, 1500);
+    } else {
+      // Al salir de Baja Energía sincronizamos visualmente el estado PIT de ambos carriles
+      for (const lane of LANE_IDS) {
+        this.renderLanePitIndicator(lane, this.laneInPit[lane]);
+      }
     }
   }
 
@@ -1290,14 +1375,23 @@ export class SensorView {
   }
 
   private resetCounters(): void {
-    this.lapFilter.reset();
+    this.sensor.resetLapFilter();
     this.lanePeaks = { 1: 0, 2: 0 };
+    this.laneInPit = { 1: false, 2: false };
     for (const lane of LANE_IDS) {
       const ui = this.laneUi[lane];
       ui.lapsText.textContent = '0';
       ui.lapTimeText.textContent = '--.-- s';
       ui.peakText.textContent = '0';
+      this.renderLanePitIndicator(lane, false);
     }
+  }
+
+  private renderLanePitIndicator(lane: LaneId, inPit: boolean): void {
+    this.roiOverlay.setLaneInPit(lane, inPit);
+    const ui = this.laneUi[lane];
+    ui.pitPill.hidden = !inPit;
+    ui.card.classList.toggle('is-in-pit', inPit);
   }
 
   private resetSignalMeters(): void {
@@ -1323,6 +1417,11 @@ export class SensorView {
   private renderCooldownReadout(): void {
     const ms = this.config.cooldownMs;
     this.cooldownOutput.textContent = `${ms} ms (${(ms / 1000).toFixed(1)} s)`;
+  }
+
+  private renderPitHoldReadout(): void {
+    const ms = this.config.pitHoldMs;
+    this.pitHoldOutput.textContent = `${ms} ms (${(ms / 1000).toFixed(2)} s)`;
   }
 
   private setCalibrationPill(variant: CalibrationPillVariant, text: string): void {

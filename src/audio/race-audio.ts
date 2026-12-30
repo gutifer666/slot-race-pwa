@@ -17,6 +17,9 @@ export interface RaceAudioOptions {
 }
 
 const MAX_SPEECH_QUEUE = 2;
+const REFUEL_PULSE_INTERVAL_MS = 300;
+const REFUEL_FREQ_MIN_HZ = 320;
+const REFUEL_FREQ_MAX_HZ = 880;
 
 /**
  * Motor de audio y locución para el Panel de Carrera (iPadOS Safari compatible).
@@ -33,6 +36,8 @@ export class RaceAudio {
   private readonly speechQueue: SpeechQueueItem[] = [];
   private spanishVoice: SpeechSynthesisVoice | null = null;
   private speechFallbackTimerId: number | null = null;
+  private refuelTimerId: number | null = null;
+  private refuelFuelPct = 0;
 
   private readonly handleVoicesChanged = (): void => {
     this.selectSpanishVoice();
@@ -54,6 +59,9 @@ export class RaceAudio {
 
   public setSoundEnabled(enabled: boolean): void {
     this.soundEnabled = enabled;
+    if (!enabled) {
+      this.stopRefuelLoop();
+    }
   }
 
   public isVoiceEnabled(): boolean {
@@ -186,6 +194,100 @@ export class RaceAudio {
     this.scheduleTone(ctx, 990, now + 0.085, 0.11, 'sine', 0.24);
   }
 
+  /**
+   * Mantiene o detiene el pulso rítmico ascendente de repostaje (~300 ms, 320..880 Hz).
+   * Se detiene limpiamente al salir de boxes, llenar al 100 %, pausar, reiniciar o silenciar.
+   */
+  public updateRefuelLoop(active: boolean, fuelPct: number): void {
+    if (!active || !this.soundEnabled) {
+      this.stopRefuelLoop();
+      return;
+    }
+
+    this.refuelFuelPct = Math.min(99, Math.max(0, fuelPct));
+
+    if (this.refuelTimerId === null) {
+      this.playRefuelPulse(this.refuelFuelPct);
+      this.refuelTimerId = window.setInterval(() => {
+        if (!this.soundEnabled) {
+          this.stopRefuelLoop();
+          return;
+        }
+        this.playRefuelPulse(this.refuelFuelPct);
+      }, REFUEL_PULSE_INTERVAL_MS);
+    }
+  }
+
+  public stopRefuelLoop(): void {
+    if (this.refuelTimerId !== null) {
+      window.clearInterval(this.refuelTimerId);
+      this.refuelTimerId = null;
+    }
+  }
+
+  private playRefuelPulse(fuelPct: number): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const clamped = Math.min(99, Math.max(0, fuelPct));
+    const freqHz =
+      REFUEL_FREQ_MIN_HZ + (clamped / 99) * (REFUEL_FREQ_MAX_HZ - REFUEL_FREQ_MIN_HZ);
+    this.playTone(freqHz, 0.065, 'sine', 0.19);
+  }
+
+  public playLowFuelAlert(): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const ctx = this.prepareContext();
+    if (!ctx) {
+      return;
+    }
+    const now = ctx.currentTime;
+    this.scheduleTone(ctx, 660, now, 0.085, 'triangle', 0.25);
+    this.scheduleTone(ctx, 660, now + 0.125, 0.095, 'triangle', 0.27);
+  }
+
+  public playFuelFull(): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const ctx = this.prepareContext();
+    if (!ctx) {
+      return;
+    }
+    const now = ctx.currentTime;
+    this.scheduleTone(ctx, 880, now, 0.09, 'triangle', 0.28);
+    this.scheduleTone(ctx, 1318.5, now + 0.09, 0.22, 'triangle', 0.34);
+  }
+
+  public playInvalidLapNoFuel(): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const ctx = this.prepareContext();
+    if (!ctx) {
+      return;
+    }
+    const now = ctx.currentTime;
+    this.scheduleTone(ctx, 230, now, 0.14, 'sawtooth', 0.17);
+    this.scheduleTone(ctx, 175, now + 0.15, 0.2, 'sawtooth', 0.19);
+  }
+
+  public playDnfNoFuel(): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const ctx = this.prepareContext();
+    if (!ctx) {
+      return;
+    }
+    const now = ctx.currentTime;
+    this.scheduleTone(ctx, 330, now, 0.14, 'sawtooth', 0.18);
+    this.scheduleTone(ctx, 247, now + 0.15, 0.16, 'sawtooth', 0.18);
+    this.scheduleTone(ctx, 165, now + 0.32, 0.28, 'sawtooth', 0.2);
+  }
+
   public announceFastestLap(driverName: string): void {
     this.enqueueSpeech(`¡Vuelta rápida, ${driverName}!`, 'normal');
   }
@@ -196,6 +298,22 @@ export class RaceAudio {
 
   public announceRaceWinner(driverName: string): void {
     this.enqueueSpeech(`Carrera terminada, gana ${driverName}`, 'high');
+  }
+
+  public announceLowFuel(driverName: string): void {
+    this.enqueueSpeech(`Reserva de combustible, ${driverName}`, 'normal');
+  }
+
+  public announceFuelFull(driverName: string): void {
+    this.enqueueSpeech(`Depósito lleno, ${driverName}`, 'normal');
+  }
+
+  public announceInvalidLapNoFuel(driverName: string): void {
+    this.enqueueSpeech(`Sin gasolina, ${driverName}, vuelta no válida`, 'normal');
+  }
+
+  public announceDnfNoFuel(driverName: string): void {
+    this.enqueueSpeech(`${driverName} abandona sin combustible`, 'normal');
   }
 
   public cancelSpeech(): void {
@@ -212,6 +330,7 @@ export class RaceAudio {
   }
 
   public destroy(): void {
+    this.stopRefuelLoop();
     this.cancelSpeech();
     if (this.hasSpeechSynthesis()) {
       window.speechSynthesis.removeEventListener?.('voiceschanged', this.handleVoicesChanged);

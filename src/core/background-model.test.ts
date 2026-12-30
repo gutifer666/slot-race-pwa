@@ -145,4 +145,80 @@ describe('LaneBackgroundModel', () => {
     expect(resized.baselineDelta).toBe(0);
     expect(model.getBaseline()?.length).toBe(27);
   });
+
+  it('congela la EMA indefinidamente mientras hay un coche parado en boxes (baselineDelta >= threshold * 0.65)', () => {
+    const model = new LaneBackgroundModel({
+      alpha: 0.04,
+      maxFrameDeltaForAdapt: 8,
+      autoAdapt: true,
+    });
+    const threshold = 45; // umbral de ocupación: 45 * 0.65 = 29.25
+
+    // Pista vacía en 100
+    model.evaluate(makeSolidRgba(100, 100, 100), 4, threshold);
+    expect(model.getBaseline()).toBeInstanceOf(Float32Array);
+
+    // Un coche entra y se detiene sobre la caja (delta = 80 >= 29.25)
+    const entry = model.evaluate(makeSolidRgba(180, 180, 180), 4, threshold);
+    expect(entry.baselineDelta).toBeCloseTo(80, 5);
+    expect(entry.adapted).toBe(false);
+
+    // Coche completamente quieto durante 200 fotogramas (frameDelta = 0 < 8, pero ocupado)
+    for (let f = 0; f < 200; f += 1) {
+      const stopped = model.evaluate(makeSolidRgba(180, 180, 180), 4, threshold);
+      expect(stopped.frameDelta).toBeCloseTo(0, 5);
+      expect(stopped.baselineDelta).toBeCloseTo(80, 5);
+      expect(stopped.adapted).toBe(false);
+    }
+
+    // El baseline permanece intacto en 100 (el coche nunca es absorbido)
+    expect(model.getBaseline()?.[0]).toBeCloseTo(100, 5);
+  });
+
+  it('reanuda la adaptación EMA en cuanto el coche sale de boxes y el carril queda libre', () => {
+    const model = new LaneBackgroundModel({
+      alpha: 0.04,
+      maxFrameDeltaForAdapt: 8,
+      autoAdapt: true,
+    });
+    const threshold = 45; // ocupación = 29.25
+
+    model.evaluate(makeSolidRgba(100, 100, 100), 4, threshold);
+
+    // Coche detenido 40 frames
+    for (let f = 0; f < 40; f += 1) {
+      const res = model.evaluate(makeSolidRgba(190, 190, 190), 4, threshold);
+      expect(res.adapted).toBe(false);
+    }
+
+    // El coche sale y la luz de la pista varió ligeramente a 106 (delta = 6 < 29.25)
+    // En el primer frame de salida frameDelta es alto (84 >= 8), así que no adapta aún
+    const exitFrame = model.evaluate(makeSolidRgba(106, 106, 106), 4, threshold);
+    expect(exitFrame.adapted).toBe(false);
+    expect(exitFrame.baselineDelta).toBeCloseTo(6, 5);
+
+    // En el siguiente frame estable con carril libre (frameDelta = 0 < 8 y baselineDelta = 6 < 29.25)
+    // la EMA vuelve a adaptarse con precisión Float32Array
+    const recovery = model.evaluate(makeSolidRgba(106, 106, 106), 4, threshold);
+    expect(recovery.adapted).toBe(true);
+    expect(model.getBaseline()?.[0]).toBeCloseTo(100 * 0.96 + 106 * 0.04, 4);
+  });
+
+  it('permite calibración manual inmediata (setBaseline) incluso tras congelado por ocupación', () => {
+    const model = new LaneBackgroundModel({ autoAdapt: true });
+    const threshold = 40;
+
+    model.evaluate(makeSolidRgba(100, 100, 100), 4, threshold);
+    for (let f = 0; f < 20; f += 1) {
+      expect(model.evaluate(makeSolidRgba(180, 180, 180), 4, threshold).adapted).toBe(false);
+    }
+
+    // Calibración manual resetea el baseline inmediatamente a 120
+    const manualBaseline = new Float32Array(12).fill(120);
+    model.setBaseline(manualBaseline, 4);
+
+    const afterCalib = model.evaluate(makeSolidRgba(122, 122, 122), 4, threshold);
+    expect(afterCalib.baselineDelta).toBeCloseTo(2, 5);
+    expect(afterCalib.adapted).toBe(true);
+  });
 });

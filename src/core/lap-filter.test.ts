@@ -88,8 +88,9 @@ describe('LapFilter', () => {
     expect(filter.processSample(2, 50, 9000)).toBeNull();
     expect(filter.getLaneState(2).isActive).toBe(true);
 
-    // El coche abandona la ROI: cae por debajo de 21
+    // El coche abandona la ROI: cae por debajo de 21 durante >= pitExitDebounceMs (150 ms)
     expect(filter.processSample(2, 20.9, 9500)).toBeNull();
+    expect(filter.processSample(2, 15, 9650)).toBeNull();
     expect(filter.getLaneState(2).isActive).toBe(false);
 
     // Nuevo paso legítimo
@@ -184,14 +185,24 @@ describe('LapFilter', () => {
     filter.reset();
 
     expect(filter.getLaneState(1)).toEqual({
+      phase: 'CLEAR',
       isActive: false,
+      isInPit: false,
       lastPassTimestampMs: null,
       passCount: 0,
+      occupiedSinceMs: null,
+      pitExitSinceMs: null,
+      lastPitExitMs: null,
     });
     expect(filter.getLaneState(2)).toEqual({
+      phase: 'CLEAR',
       isActive: false,
+      isInPit: false,
       lastPassTimestampMs: null,
       passCount: 0,
+      occupiedSinceMs: null,
+      pitExitSinceMs: null,
+      lastPitExitMs: null,
     });
 
     // Tras reiniciar, el siguiente paso vuelve a ser el primero (lapTimeMs = null)
@@ -213,5 +224,149 @@ describe('LapFilter', () => {
 
     expect(filter.processSample(1, 55, 2000)).toBeNull();
     expect(filter.processSample(1, 55, 1500)).toBeNull();
+  });
+
+  it('distingue un paso rápido normal de una parada sostenida en boxes (CLEAR -> OCCUPIED -> IN_PIT -> CLEAR)', () => {
+    const filter = new LapFilter({
+      threshold: 40,
+      cooldownMs: 2500,
+      pitHoldMs: 600,
+      pitExitDebounceMs: 150,
+      pitExitGuardMs: 300,
+    });
+
+    // Paso rápido normal (dura 120 ms < 600 ms): emite LANE_PASS pero nunca PIT_ENTER
+    const fastEnter = filter.evaluateSample(1, 70, 1000);
+    expect(fastEnter.passEvent?.passCount).toBe(1);
+    expect(fastEnter.pitTransition).toBeNull();
+    expect(fastEnter.phase).toBe('OCCUPIED');
+
+    const fastMid = filter.evaluateSample(1, 55, 1100);
+    expect(fastMid.pitTransition).toBeNull();
+    expect(fastMid.phase).toBe('OCCUPIED');
+
+    const fastExit = filter.evaluateSample(1, 10, 1120);
+    expect(fastExit.pitTransition).toBeNull();
+    expect(fastExit.phase).toBe('CLEAR');
+
+    // Siguiente vuelta: el coche frena y se detiene sobre la caja
+    const pitStopEntry = filter.evaluateSample(1, 68, 4000);
+    expect(pitStopEntry.passEvent?.passCount).toBe(2);
+    expect(pitStopEntry.phase).toBe('OCCUPIED');
+
+    // A los 599 ms todavía no entra en IN_PIT
+    const almostPit = filter.evaluateSample(1, 30, 4599); // 30 >= 40 * 0.7 (28)
+    expect(almostPit.pitTransition).toBeNull();
+    expect(almostPit.phase).toBe('OCCUPIED');
+
+    // A los 600 ms entra en IN_PIT y emite PIT_ENTER
+    const pitEnter = filter.evaluateSample(1, 30, 4600);
+    expect(pitEnter.passEvent).toBeNull();
+    expect(pitEnter.phase).toBe('IN_PIT');
+    expect(pitEnter.pitTransition).toEqual({
+      type: 'PIT_ENTER',
+      event: { lane: 1, timestampMs: 4600 },
+    });
+    expect(filter.getLaneState(1).isInPit).toBe(true);
+
+    // Sale de boxes: señal baja durante 150 ms continuos -> PIT_EXIT
+    expect(filter.evaluateSample(1, 5, 9000).phase).toBe('IN_PIT');
+    expect(filter.evaluateSample(1, 5, 9149).phase).toBe('IN_PIT');
+
+    const pitExit = filter.evaluateSample(1, 5, 9150);
+    expect(pitExit.passEvent).toBeNull();
+    expect(pitExit.phase).toBe('CLEAR');
+    expect(pitExit.pitTransition).toEqual({
+      type: 'PIT_EXIT',
+      event: { lane: 1, timestampMs: 9150 },
+    });
+    expect(filter.getLaneState(1).isInPit).toBe(false);
+  });
+
+  it('ignora micro-parpadeos o vibraciones mientras el coche está en IN_PIT', () => {
+    const filter = new LapFilter({
+      threshold: 40,
+      cooldownMs: 2500,
+      pitHoldMs: 600,
+      pitExitDebounceMs: 150,
+    });
+
+    filter.evaluateSample(1, 60, 1000);
+    expect(filter.evaluateSample(1, 60, 1600).pitTransition?.type).toBe('PIT_ENTER');
+
+    // Breve caída de señal de 100 ms (< 150 ms) seguida de recuperación: sigue en IN_PIT
+    expect(filter.evaluateSample(1, 10, 2000).phase).toBe('IN_PIT');
+    expect(filter.evaluateSample(1, 10, 2100).phase).toBe('IN_PIT');
+    expect(filter.evaluateSample(1, 50, 2110).phase).toBe('IN_PIT');
+
+    // Nueva caída de 120 ms tampoco debe sacar de boxes
+    expect(filter.evaluateSample(1, 8, 2500).phase).toBe('IN_PIT');
+    expect(filter.evaluateSample(1, 8, 2620).phase).toBe('IN_PIT');
+    expect(filter.evaluateSample(1, 45, 2630).phase).toBe('IN_PIT');
+    expect(filter.getLaneState(1).isInPit).toBe(true);
+
+    // Solo al bajar >= 150 ms continuos sale de IN_PIT
+    expect(filter.evaluateSample(1, 5, 3000).phase).toBe('IN_PIT');
+    const exit = filter.evaluateSample(1, 5, 3150);
+    expect(exit.pitTransition?.type).toBe('PIT_EXIT');
+    expect(exit.phase).toBe('CLEAR');
+  });
+
+  it('aplica guarda post-salida (pitExitGuardMs = 300 ms) para evitar vueltas fantasma al acelerar desde boxes', () => {
+    const filter = new LapFilter({
+      threshold: 40,
+      cooldownMs: 2500,
+      pitHoldMs: 600,
+      pitExitDebounceMs: 150,
+      pitExitGuardMs: 300,
+    });
+
+    // Entra y para en boxes 5 segundos (el cooldown de 2.5 s ya venció dentro de boxes)
+    expect(filter.evaluateSample(1, 70, 1000).passEvent?.passCount).toBe(1);
+    expect(filter.evaluateSample(1, 70, 1600).pitTransition?.type).toBe('PIT_ENTER');
+
+    // Sale de boxes en t = 6150
+    filter.evaluateSample(1, 5, 6000);
+    const exit = filter.evaluateSample(1, 5, 6150);
+    expect(exit.pitTransition?.type).toBe('PIT_EXIT');
+
+    // Pico residual de sombra/alerón a los 100 ms y 299 ms de salir -> IGNORADO
+    const ghost1 = filter.evaluateSample(1, 80, 6250);
+    expect(ghost1.passEvent).toBeNull();
+    expect(ghost1.phase).toBe('CLEAR');
+
+    const ghost2 = filter.evaluateSample(1, 80, 6449);
+    expect(ghost2.passEvent).toBeNull();
+    expect(ghost2.phase).toBe('CLEAR');
+    expect(filter.getLaneState(1).passCount).toBe(1);
+
+    // Tras superar los 300 ms de guarda, un nuevo paso sí cuenta
+    const realLap = filter.evaluateSample(1, 75, 9500);
+    expect(realLap.passEvent?.passCount).toBe(2);
+    expect(realLap.passEvent?.lapTimeMs).toBe(8500);
+  });
+
+  it('emite PIT_EXIT al calibrar (forceClear) o resetear (reset) si un carril estaba en IN_PIT', () => {
+    const filter = new LapFilter({ threshold: 40, cooldownMs: 2500, pitHoldMs: 600 });
+
+    filter.evaluateSample(1, 70, 1000);
+    filter.evaluateSample(1, 70, 1600);
+    expect(filter.getLaneState(1).phase).toBe('IN_PIT');
+
+    // Calibración fuerza CLEAR devolviendo PIT_EXIT pero preservando passCount
+    const calibExits = filter.forceClear(1, 2000);
+    expect(calibExits).toEqual([{ lane: 1, timestampMs: 2000 }]);
+    expect(filter.getLaneState(1).phase).toBe('CLEAR');
+    expect(filter.getLaneState(1).passCount).toBe(1);
+
+    // Volvemos a entrar en boxes en carril 2 y probamos reset()
+    filter.evaluateSample(2, 70, 3000);
+    filter.evaluateSample(2, 70, 3600);
+    expect(filter.getLaneState(2).phase).toBe('IN_PIT');
+
+    const resetExits = filter.reset(undefined, 4000);
+    expect(resetExits).toEqual([{ lane: 2, timestampMs: 4000 }]);
+    expect(filter.getLaneState(2).phase).toBe('CLEAR');
+    expect(filter.getLaneState(2).passCount).toBe(0);
   });
 });
