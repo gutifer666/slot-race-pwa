@@ -1,4 +1,5 @@
 import QRCode from 'qrcode';
+import { createBrowserGarageStorage } from '../adapters/indexeddb-storage';
 import { OpticalSensor } from '../adapters/optical-sensor';
 import { WebRtcPanelHost } from '../adapters/webrtc-panel-host';
 import { RaceAudio } from '../audio/race-audio';
@@ -9,6 +10,13 @@ import {
   type FuelDomainEvent,
   type FuelEmptyRule,
 } from '../core/fuel-model';
+import { GarageService, type GarageStateBundle } from '../core/garage-service';
+import {
+  isCarMaintenanceDue,
+  type Car,
+  type Driver,
+  type Track,
+} from '../core/garage-types';
 import { LapFilter } from '../core/lap-filter';
 import type { CalibrationStateMessage } from '../core/protocol';
 import {
@@ -20,6 +28,7 @@ import {
   type RaceSnapshot,
   type SessionMode,
 } from '../core/race-engine';
+import { buildRecordHuntTable, evaluateLiveRecordHunt } from '../core/record-hunt';
 import {
   LANE_IDS,
   type LaneId,
@@ -32,6 +41,14 @@ import {
   type SensorRuntimeConfig,
   type Unsubscribe,
 } from '../core/sensor-port';
+import { DriversView } from './drivers-view';
+import { GarageView } from './garage-view';
+import {
+  attachDialogLightDismiss,
+  escapeHtml,
+  renderCarSilhouetteSvg,
+} from './image-utils';
+import { RecordHuntView } from './record-hunt-view';
 import { RoiOverlay } from './roi-overlay';
 import {
   DEFAULT_SENSOR_COOLDOWN_MS,
@@ -212,29 +229,7 @@ function formatGap(lane: LaneRaceSnapshot, snapshot: RaceSnapshot): { text: stri
   return { text: '--', isLeader: false };
 }
 
-function attachSafariDialogLightDismiss(dialog: HTMLDialogElement): void {
-  if ('closedBy' in HTMLDialogElement.prototype) {
-    return;
-  }
-  const isOutside = (e: PointerEvent): boolean => {
-    const rect = dialog.getBoundingClientRect();
-    return (
-      e.clientX < rect.left ||
-      e.clientX > rect.right ||
-      e.clientY < rect.top ||
-      e.clientY > rect.bottom
-    );
-  };
-  let pressedOutside = false;
-  dialog.addEventListener('pointerdown', (e) => {
-    pressedOutside = isOutside(e);
-  });
-  dialog.addEventListener('pointerup', (e) => {
-    if (pressedOutside && isOutside(e) && dialog.open) {
-      dialog.close();
-    }
-  });
-}
+type PanelTabId = 'race' | 'garage' | 'drivers' | 'records';
 
 function updateRangeProgressVar(input: HTMLInputElement): void {
   const min = Number(input.min);
@@ -265,9 +260,35 @@ export class RacePanelView {
   private readonly localLapFilter: LapFilter | null = null;
   private localRoiOverlay: RoiOverlay | null = null;
 
+  // Navegación por pestañas y dominio Garaje (Iteración 3)
+  private activeTab: PanelTabId = 'race';
+  private liveRecordHuntOpen = false;
+  private garageService: GarageService | null = null;
+  private garageState: GarageStateBundle | null = null;
+  private garageView: GarageView | null = null;
+  private driversView: DriversView | null = null;
+  private recordHuntView: RecordHuntView | null = null;
+  private assigningLane: LaneId = 1;
+
   // Referencias DOM principales
   private readonly backBtn: HTMLButtonElement;
   private readonly sensorStatusBadge: HTMLSpanElement;
+  private readonly tabButtons: HTMLButtonElement[];
+  private readonly tabRaceLiveDot: HTMLSpanElement;
+  private readonly tabPanels: Record<PanelTabId, HTMLElement>;
+  private readonly garageMountEl: HTMLDivElement;
+  private readonly driversMountEl: HTMLDivElement;
+  private readonly recordsMountEl: HTMLDivElement;
+  private readonly quickTrackSelect: HTMLSelectElement;
+  private readonly liveHuntToggleBtn: HTMLButtonElement;
+  private readonly liveHuntPanelEl: HTMLElement;
+  private readonly liveHuntTrackNameEl: HTMLElement;
+  private readonly liveHuntListEl: HTMLOListElement;
+  private readonly laneAssignDialog: HTMLDialogElement;
+  private readonly laneAssignTitleEl: HTMLHeadingElement;
+  private readonly laneAssignForm: HTMLFormElement;
+  private readonly laneAssignDriverSelect: HTMLSelectElement;
+  private readonly laneAssignCarSelect: HTMLSelectElement;
   private readonly pairOrCameraBtn: HTMLButtonElement;
   private readonly calibrateBtn: HTMLButtonElement;
   private readonly voiceToggleBtn: HTMLButtonElement;
@@ -340,7 +361,12 @@ export class RacePanelView {
     {
       card: HTMLElement;
       position: HTMLElement;
+      carThumb: HTMLElement;
+      dorsalBadge: HTMLElement;
       name: HTMLElement;
+      carName: HTMLElement;
+      maintBadge: HTMLElement;
+      assignBtn: HTMLButtonElement;
       gap: HTMLElement;
       dnfBadge: HTMLElement;
       laps: HTMLElement;
@@ -430,6 +456,29 @@ export class RacePanelView {
 
     this.backBtn = this.q<HTMLButtonElement>('#panel-btn-back');
     this.sensorStatusBadge = this.q<HTMLSpanElement>('#panel-sensor-status');
+    this.tabButtons = Array.from(
+      this.container.querySelectorAll<HTMLButtonElement>('[data-panel-tab]')
+    );
+    this.tabRaceLiveDot = this.q<HTMLSpanElement>('#panel-tab-race-dot');
+    this.tabPanels = {
+      race: this.q<HTMLElement>('#panel-tabpanel-race'),
+      garage: this.q<HTMLElement>('#panel-tabpanel-garage'),
+      drivers: this.q<HTMLElement>('#panel-tabpanel-drivers'),
+      records: this.q<HTMLElement>('#panel-tabpanel-records'),
+    };
+    this.garageMountEl = this.q<HTMLDivElement>('#garage-view-mount');
+    this.driversMountEl = this.q<HTMLDivElement>('#drivers-view-mount');
+    this.recordsMountEl = this.q<HTMLDivElement>('#records-view-mount');
+    this.quickTrackSelect = this.q<HTMLSelectElement>('#panel-track-select');
+    this.liveHuntToggleBtn = this.q<HTMLButtonElement>('#panel-btn-live-hunt');
+    this.liveHuntPanelEl = this.q<HTMLElement>('#live-record-hunt-panel');
+    this.liveHuntTrackNameEl = this.q<HTMLElement>('#live-hunt-track-name');
+    this.liveHuntListEl = this.q<HTMLOListElement>('#live-hunt-list');
+    this.laneAssignDialog = this.q<HTMLDialogElement>('#lane-assign-dialog');
+    this.laneAssignTitleEl = this.q<HTMLHeadingElement>('#lane-assign-title');
+    this.laneAssignForm = this.q<HTMLFormElement>('#lane-assign-form');
+    this.laneAssignDriverSelect = this.q<HTMLSelectElement>('#lane-assign-driver');
+    this.laneAssignCarSelect = this.q<HTMLSelectElement>('#lane-assign-car');
     this.pairOrCameraBtn = this.q<HTMLButtonElement>('#panel-btn-pair-or-cam');
     this.calibrateBtn = this.q<HTMLButtonElement>('#panel-btn-calibrate');
     this.voiceToggleBtn = this.q<HTMLButtonElement>('#panel-btn-voice');
@@ -534,9 +583,10 @@ export class RacePanelView {
     }
 
     if (this.pairingDialog) {
-      attachSafariDialogLightDismiss(this.pairingDialog);
+      attachDialogLightDismiss(this.pairingDialog);
     }
-    attachSafariDialogLightDismiss(this.settingsDialog);
+    attachDialogLightDismiss(this.settingsDialog);
+    attachDialogLightDismiss(this.laneAssignDialog);
 
     this.bindSensorEvents();
     this.bindUiEvents();
@@ -548,6 +598,7 @@ export class RacePanelView {
 
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
     void this.acquireWakeLock();
+    void this.initGarageDomain();
 
     if (this.host) {
       void this.startRemoteHost();
@@ -574,14 +625,52 @@ export class RacePanelView {
             </span>
           </div>
 
-          <div class="panel-session-bar" role="group" aria-label="Modo de sesión">
-            <div class="segmented-control">
-              <button id="panel-mode-race" type="button" class="seg-btn is-active">Carrera</button>
-              <button id="panel-mode-practice" type="button" class="seg-btn">Práctica</button>
-            </div>
-            <div id="panel-lap-presets" class="lap-presets" aria-label="Vueltas rápidas">
-              ${presetButtons}
-            </div>
+          <div class="panel-nav-tabs" role="tablist" aria-label="Secciones del Panel">
+            <button
+              id="panel-tab-btn-race"
+              type="button"
+              role="tab"
+              class="panel-tab-btn"
+              data-panel-tab="race"
+              aria-selected="true"
+              tabindex="0"
+            >
+              Carrera
+              <span id="panel-tab-race-dot" class="tab-live-dot" hidden aria-hidden="true"></span>
+            </button>
+            <button
+              id="panel-tab-btn-garage"
+              type="button"
+              role="tab"
+              class="panel-tab-btn"
+              data-panel-tab="garage"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              Garaje
+            </button>
+            <button
+              id="panel-tab-btn-drivers"
+              type="button"
+              role="tab"
+              class="panel-tab-btn"
+              data-panel-tab="drivers"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              Pilotos
+            </button>
+            <button
+              id="panel-tab-btn-records"
+              type="button"
+              role="tab"
+              class="panel-tab-btn"
+              data-panel-tab="records"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              Caza Récords
+            </button>
           </div>
 
           <div class="panel-top-actions">
@@ -602,67 +691,147 @@ export class RacePanelView {
 
         <div id="panel-error-banner" class="error-banner" role="alert" hidden></div>
 
-        ${
-          !isRemote
-            ? `
-          <section id="local-camera-drawer" class="local-camera-drawer" aria-label="Cámara local y ROIs">
-            <div class="local-camera-stage">
-              <video id="local-camera-video" playsinline muted autoplay></video>
-              <div id="local-roi-overlay" class="roi-overlay"></div>
+        <section id="panel-tabpanel-race" role="tabpanel" aria-labelledby="panel-tab-btn-race" class="panel-tab-section">
+          <div class="race-subbar">
+            <div class="panel-session-bar" role="group" aria-label="Modo de sesión">
+              <div class="segmented-control">
+                <button id="panel-mode-race" type="button" class="seg-btn is-active">Carrera</button>
+                <button id="panel-mode-practice" type="button" class="seg-btn">Práctica</button>
+              </div>
+              <div id="panel-lap-presets" class="lap-presets" aria-label="Vueltas rápidas">
+                ${presetButtons}
+              </div>
             </div>
-            <div class="local-camera-actions">
-              <p class="local-camera-tip">
-                Inicia la cámara, arrastra <strong>C1</strong> y <strong>C2</strong> sobre los carriles y pulsa <strong>Calibrar Sensor</strong>.
-              </p>
-              <button id="local-btn-toggle-cam" type="button" class="btn btn-primary btn-compact">
-                Iniciar Cámara
+
+            <div class="race-subbar-right">
+              <label class="quick-track-picker">
+                <span class="sr-only">Pista activa</span>
+                <select id="panel-track-select" class="field-select field-select-compact" aria-label="Pista activa"></select>
+              </label>
+              <button
+                id="panel-btn-live-hunt"
+                type="button"
+                class="btn btn-ghost btn-compact"
+                aria-expanded="false"
+                aria-controls="live-record-hunt-panel"
+              >
+                🏆 Caza Récords
+              </button>
+            </div>
+          </div>
+
+          ${
+            !isRemote
+              ? `
+            <section id="local-camera-drawer" class="local-camera-drawer" aria-label="Cámara local y ROIs">
+              <div class="local-camera-stage">
+                <video id="local-camera-video" playsinline muted autoplay></video>
+                <div id="local-roi-overlay" class="roi-overlay"></div>
+              </div>
+              <div class="local-camera-actions">
+                <p class="local-camera-tip">
+                  Inicia la cámara, arrastra <strong>C1</strong> y <strong>C2</strong> sobre los carriles y pulsa <strong>Calibrar Sensor</strong>.
+                </p>
+                <button id="local-btn-toggle-cam" type="button" class="btn btn-primary btn-compact">
+                  Iniciar Cámara
+                </button>
+              </div>
+            </section>
+          `
+              : ''
+          }
+
+          <section id="f1-lights-bar" class="f1-lights-bar" aria-label="Semáforo de salida F1">
+            <div class="f1-lights-group" aria-hidden="true">
+              <span class="f1-light" data-light="1"></span>
+              <span class="f1-light" data-light="2"></span>
+              <span class="f1-light" data-light="3"></span>
+              <span class="f1-light" data-light="4"></span>
+              <span class="f1-light" data-light="5"></span>
+            </div>
+            <span id="race-state-banner" class="race-state-banner" aria-live="polite">
+              Listo para la salida
+            </span>
+          </section>
+
+          <section id="podium-section" class="podium-section" aria-live="polite" hidden>
+            <div class="podium-card">
+              <span class="podium-eyebrow">BANDERA A CUADROS · PODIO FINAL</span>
+              <h2 id="podium-winner" class="podium-winner">Ganador: Carril 1</h2>
+              <div id="podium-summary" class="podium-summary"></div>
+              <button id="podium-btn-new-race" type="button" class="btn btn-primary">
+                Preparar Nueva Carrera
               </button>
             </div>
           </section>
-        `
-            : ''
-        }
 
-        <section id="f1-lights-bar" class="f1-lights-bar" aria-label="Semáforo de salida F1">
-          <div class="f1-lights-group" aria-hidden="true">
-            <span class="f1-light" data-light="1"></span>
-            <span class="f1-light" data-light="2"></span>
-            <span class="f1-light" data-light="3"></span>
-            <span class="f1-light" data-light="4"></span>
-            <span class="f1-light" data-light="5"></span>
+          <div class="race-workspace">
+            <main class="panel-telemetry-grid" aria-label="Telemetría de carrera">
+              ${this.renderRaceLaneCard(1)}
+              ${this.renderRaceLaneCard(2)}
+            </main>
+
+            <aside id="live-record-hunt-panel" class="live-hunt-panel" aria-label="Caza Récords en vivo" hidden>
+              <div class="live-hunt-header">
+                <div>
+                  <span class="live-hunt-eyebrow">CAZA RÉCORDS EN VIVO</span>
+                  <h3 id="live-hunt-track-name" class="live-hunt-track">Pista activa</h3>
+                </div>
+                <button type="button" class="btn btn-ghost btn-compact" data-open-records-tab>
+                  Ver tabla →
+                </button>
+              </div>
+              <ol id="live-hunt-list" class="live-hunt-list"></ol>
+            </aside>
           </div>
-          <span id="race-state-banner" class="race-state-banner" aria-live="polite">
-            Listo para la salida
-          </span>
-        </section>
 
-        <section id="podium-section" class="podium-section" aria-live="polite" hidden>
-          <div class="podium-card">
-            <span class="podium-eyebrow">BANDERA A CUADROS · PODIO FINAL</span>
-            <h2 id="podium-winner" class="podium-winner">Ganador: Carril 1</h2>
-            <div id="podium-summary" class="podium-summary"></div>
-            <button id="podium-btn-new-race" type="button" class="btn btn-primary">
-              Preparar Nueva Carrera
+          <footer class="panel-bottom-controls">
+            <button id="panel-btn-start" type="button" class="btn btn-start-race">
+              Iniciar Carrera
             </button>
-          </div>
+            <button id="panel-btn-red-flag" type="button" class="btn btn-red-flag" disabled>
+              Bandera Roja
+            </button>
+            <button id="panel-btn-reset" type="button" class="btn btn-ghost btn-large">
+              Reiniciar
+            </button>
+          </footer>
         </section>
 
-        <main class="panel-telemetry-grid" aria-label="Telemetría de carrera">
-          ${this.renderRaceLaneCard(1)}
-          ${this.renderRaceLaneCard(2)}
-        </main>
+        <section id="panel-tabpanel-garage" role="tabpanel" aria-labelledby="panel-tab-btn-garage" class="panel-tab-section" hidden>
+          <div id="garage-view-mount"></div>
+        </section>
 
-        <footer class="panel-bottom-controls">
-          <button id="panel-btn-start" type="button" class="btn btn-start-race">
-            Iniciar Carrera
-          </button>
-          <button id="panel-btn-red-flag" type="button" class="btn btn-red-flag" disabled>
-            Bandera Roja
-          </button>
-          <button id="panel-btn-reset" type="button" class="btn btn-ghost btn-large">
-            Reiniciar
-          </button>
-        </footer>
+        <section id="panel-tabpanel-drivers" role="tabpanel" aria-labelledby="panel-tab-btn-drivers" class="panel-tab-section" hidden>
+          <div id="drivers-view-mount"></div>
+        </section>
+
+        <section id="panel-tabpanel-records" role="tabpanel" aria-labelledby="panel-tab-btn-records" class="panel-tab-section" hidden>
+          <div id="records-view-mount"></div>
+        </section>
+
+        <dialog id="lane-assign-dialog" class="app-dialog app-dialog-sm" closedby="any" aria-labelledby="lane-assign-title">
+          <div class="dialog-header">
+            <h1 id="lane-assign-title">Asignar Carril 1</h1>
+            <form method="dialog">
+              <button type="submit" class="btn btn-ghost btn-compact" aria-label="Cerrar">✕</button>
+            </form>
+          </div>
+          <form id="lane-assign-form" class="settings-modal-body">
+            <label class="field">
+              <span>Piloto</span>
+              <select id="lane-assign-driver" class="field-select" autofocus></select>
+            </label>
+            <label class="field">
+              <span>Coche</span>
+              <select id="lane-assign-car" class="field-select"></select>
+            </label>
+            <div class="dialog-form-actions">
+              <button type="button" class="btn btn-ghost btn-compact" data-close-assign-dialog>Cancelar</button>
+              <button type="submit" class="btn btn-primary btn-compact">Aplicar</button>
+            </div>
+          </form>
+        </dialog>
 
         ${
           isRemote
@@ -871,9 +1040,27 @@ export class RacePanelView {
         <div class="race-card-top">
           <div class="race-pos-group">
             <span id="race-lane-${lane}-pos" class="race-position">${lane}º</span>
+            <div id="race-lane-${lane}-car-thumb" class="race-car-thumb" aria-hidden="true">
+              ${renderCarSilhouetteSvg('race-car-svg')}
+            </div>
             <div class="race-driver-block">
-              <span class="race-lane-tag">Carril ${lane}</span>
+              <div class="race-driver-meta-row">
+                <span class="race-lane-tag">Carril ${lane}</span>
+                <span id="race-lane-${lane}-dorsal" class="driver-dorsal-mini">#${lane}</span>
+                <span id="race-lane-${lane}-maint-badge" class="maint-alert-pill" hidden>Mantenimiento</span>
+              </div>
               <h2 id="race-lane-${lane}-name" class="race-driver-name">Carril ${lane}</h2>
+              <div class="race-car-line">
+                <span id="race-lane-${lane}-car" class="race-car-name">Sin coche asignado</span>
+                <button
+                  id="race-lane-${lane}-assign-btn"
+                  type="button"
+                  class="btn-inline-change"
+                  data-assign-lane="${lane}"
+                >
+                  Cambiar
+                </button>
+              </div>
             </div>
           </div>
           <div class="race-top-badges">
@@ -954,7 +1141,12 @@ export class RacePanelView {
     return {
       card: this.q<HTMLElement>(`#race-card-${lane}`),
       position: this.q<HTMLElement>(`#race-lane-${lane}-pos`),
+      carThumb: this.q<HTMLElement>(`#race-lane-${lane}-car-thumb`),
+      dorsalBadge: this.q<HTMLElement>(`#race-lane-${lane}-dorsal`),
       name: this.q<HTMLElement>(`#race-lane-${lane}-name`),
+      carName: this.q<HTMLElement>(`#race-lane-${lane}-car`),
+      maintBadge: this.q<HTMLElement>(`#race-lane-${lane}-maint-badge`),
+      assignBtn: this.q<HTMLButtonElement>(`#race-lane-${lane}-assign-btn`),
       gap: this.q<HTMLElement>(`#race-lane-${lane}-gap`),
       dnfBadge: this.q<HTMLElement>(`#race-lane-${lane}-dnf-badge`),
       laps: this.q<HTMLElement>(`#race-lane-${lane}-laps`),
@@ -1095,6 +1287,91 @@ export class RacePanelView {
       this.onBack();
     });
 
+    // Navegación por pestañas (sin destruir RaceEngine ni la sesión activa)
+    for (const tabBtn of this.tabButtons) {
+      tabBtn.addEventListener('click', () => {
+        const tab = tabBtn.dataset.panelTab as PanelTabId | undefined;
+        if (tab) {
+          this.switchTab(tab);
+        }
+      });
+      tabBtn.addEventListener('keydown', (event) => {
+        const idx = this.tabButtons.indexOf(tabBtn);
+        if (idx === -1) {
+          return;
+        }
+        let nextIdx = -1;
+        if (event.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % this.tabButtons.length;
+        } else if (event.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + this.tabButtons.length) % this.tabButtons.length;
+        } else if (event.key === 'Home') {
+          nextIdx = 0;
+        } else if (event.key === 'End') {
+          nextIdx = this.tabButtons.length - 1;
+        }
+        if (nextIdx >= 0) {
+          event.preventDefault();
+          const target = this.tabButtons[nextIdx];
+          target.focus();
+          const tab = target.dataset.panelTab as PanelTabId | undefined;
+          if (tab) {
+            this.switchTab(tab);
+          }
+        }
+      });
+    }
+
+    this.quickTrackSelect.addEventListener('change', () => {
+      const trackId = this.quickTrackSelect.value;
+      if (!trackId || !this.garageService) {
+        return;
+      }
+      void this.garageService.setActiveTrack(trackId).then(() => this.refreshGarageState());
+    });
+
+    this.liveHuntToggleBtn.addEventListener('click', () => {
+      this.liveRecordHuntOpen = !this.liveRecordHuntOpen;
+      this.liveHuntPanelEl.hidden = !this.liveRecordHuntOpen;
+      this.liveHuntToggleBtn.setAttribute('aria-expanded', String(this.liveRecordHuntOpen));
+      this.liveHuntToggleBtn.classList.toggle('is-active-toggle', this.liveRecordHuntOpen);
+      if (this.liveRecordHuntOpen) {
+        this.renderLiveRecordHunt();
+      }
+    });
+
+    this.container
+      .querySelector('[data-open-records-tab]')
+      ?.addEventListener('click', () => this.switchTab('records'));
+
+    for (const laneId of LANE_IDS) {
+      this.laneUi[laneId].assignBtn.addEventListener('click', () => {
+        this.openLaneAssignDialog(laneId);
+      });
+    }
+
+    this.container
+      .querySelector('[data-close-assign-dialog]')
+      ?.addEventListener('click', () => this.laneAssignDialog.close());
+
+    this.laneAssignForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!this.garageService) {
+        return;
+      }
+      const driverId = this.laneAssignDriverSelect.value;
+      const carId = this.laneAssignCarSelect.value;
+      if (!driverId || !carId) {
+        return;
+      }
+      void this.garageService
+        .setLaneAssignment(this.assigningLane, { driverId, carId })
+        .then(() => {
+          this.laneAssignDialog.close();
+          return this.refreshGarageState();
+        });
+    });
+
     this.pairOrCameraBtn.addEventListener('click', () => {
       if (this.sourceMode === 'remote') {
         this.openPairingModal();
@@ -1215,11 +1492,17 @@ export class RacePanelView {
     });
 
     this.inputTrackLength.addEventListener('change', () => {
-      const value = Math.max(0, Math.min(500, Number(this.inputTrackLength.value) || 0));
+      const value = Math.max(0.1, Math.min(500, Number(this.inputTrackLength.value) || 0));
       this.panelConfig.trackLengthMeters = value;
       const snap = this.engine.updateConfig({ trackLengthMeters: value });
       this.renderRaceSnapshot(snap);
       savePanelConfig(this.panelConfig);
+      const activeTrack = this.getActiveTrack();
+      if (this.garageService && activeTrack) {
+        void this.garageService
+          .updateTrack(activeTrack.id, { lengthMeters: value })
+          .then(() => this.refreshGarageState());
+      }
     });
 
     this.toggleSound.addEventListener('change', () => {
@@ -1642,6 +1925,9 @@ export class RacePanelView {
           this.audio.playRaceFinish();
           this.audio.announceRaceWinner(winnerName);
           this.renderPodium(result.snapshot);
+          if (result.snapshot.config.mode === 'RACE') {
+            void this.attributeRaceFinish(result.winnerLane);
+          }
         }
       }
       return;
@@ -1652,6 +1938,10 @@ export class RacePanelView {
 
     const driverName = result.snapshot.lanes[result.lane].name;
 
+    if (!result.isFlyingStart && result.lapTimeMs !== null && result.lapTimeMs > 0) {
+      void this.attributeValidLap(result.lane, result.lapTimeMs, result.isRaceFinished);
+    }
+
     if (result.isRaceFinished) {
       this.stopFuelLoop();
       this.lightsBarEl.classList.remove('is-green', 'is-red-flag', 'is-countdown');
@@ -1659,6 +1949,9 @@ export class RacePanelView {
       this.audio.playRaceFinish();
       this.audio.announceRaceWinner(driverName);
       this.renderPodium(result.snapshot);
+      if (result.snapshot.config.mode === 'RACE' && result.winnerLane) {
+        void this.attributeRaceFinish(result.winnerLane);
+      }
       return;
     }
 
@@ -1978,10 +2271,20 @@ export class RacePanelView {
     this.redFlagBtn.textContent = isPaused ? 'Reanudar (Bandera Verde)' : 'Bandera Roja';
     this.redFlagBtn.classList.toggle('is-paused', isPaused);
 
-    // Bloquear cambio de modo mientras hay carrera activa
+    // Bloquear cambio de modo y reasignación mientras hay carrera o cuenta atrás activa
     const lockModeControls = isRunning || isCountdown || isPaused;
     this.modeRaceBtn.disabled = lockModeControls;
     this.modePracticeBtn.disabled = lockModeControls;
+    this.quickTrackSelect.disabled = isRunning || isCountdown;
+    for (const laneId of LANE_IDS) {
+      this.laneUi[laneId].assignBtn.disabled = isRunning || isCountdown;
+    }
+
+    this.tabRaceLiveDot.hidden = !(this.activeTab !== 'race' && (isRunning || isCountdown));
+
+    if (this.liveRecordHuntOpen) {
+      this.renderLiveRecordHunt(snapshot);
+    }
   }
 
   private renderFuelSnapshot(snapshot: RaceSnapshot): void {
@@ -2260,12 +2563,327 @@ export class RacePanelView {
     this.errorBannerEl.hidden = true;
   }
 
+  // =========================================================================
+  // Integración Dominio Garaje, Pilotos, Pistas y Caza Récords (Iteración 3)
+  // =========================================================================
+
+  private async initGarageDomain(): Promise<void> {
+    try {
+      const { storage } = await createBrowserGarageStorage();
+      if (this.destroyed) {
+        return;
+      }
+      const service = new GarageService(storage);
+      this.garageService = service;
+
+      const onStateChanged = async (): Promise<void> => {
+        await this.refreshGarageState();
+      };
+
+      this.garageView = new GarageView({
+        container: this.garageMountEl,
+        service,
+        onStateChanged,
+      });
+      this.driversView = new DriversView({
+        container: this.driversMountEl,
+        service,
+        onStateChanged,
+      });
+      this.recordHuntView = new RecordHuntView({
+        container: this.recordsMountEl,
+        service,
+        onStateChanged,
+      });
+
+      const initialState = await service.ensureInitialSeed();
+      if (this.destroyed) {
+        return;
+      }
+      this.applyGarageState(initialState);
+    } catch {
+      // Si falla por completo el dominio de garaje, el cronómetro sigue operativo
+    }
+  }
+
+  private async refreshGarageState(): Promise<void> {
+    if (!this.garageService || this.destroyed) {
+      return;
+    }
+    const state = await this.garageService.getState();
+    if (this.destroyed) {
+      return;
+    }
+    this.applyGarageState(state);
+  }
+
+  private applyGarageState(state: GarageStateBundle): void {
+    this.garageState = state;
+    this.syncEngineWithGarage(state);
+    this.renderGarageIdentity(state);
+    this.renderQuickTrackSelect(state);
+    this.garageView?.render(state);
+    this.driversView?.render(state);
+    this.recordHuntView?.render(state);
+    if (this.liveRecordHuntOpen) {
+      this.renderLiveRecordHunt();
+    }
+  }
+
+  private getActiveTrack(): Track | null {
+    if (!this.garageState) {
+      return null;
+    }
+    return (
+      this.garageState.tracks.find((t) => t.id === this.garageState!.assignments.activeTrackId) ??
+      this.garageState.tracks[0] ??
+      null
+    );
+  }
+
+  private getLaneAssignedEntities(
+    lane: LaneId,
+    state: GarageStateBundle
+  ): { driver: Driver | null; car: Car | null } {
+    const assign = state.assignments[lane];
+    const driver = state.drivers.find((d) => d.id === assign.driverId) ?? null;
+    const car = state.cars.find((c) => c.id === assign.carId) ?? null;
+    return { driver, car };
+  }
+
+  private syncEngineWithGarage(state: GarageStateBundle): void {
+    const track = this.getActiveTrack();
+    const l1 = this.getLaneAssignedEntities(1, state);
+    const l2 = this.getLaneAssignedEntities(2, state);
+
+    const laneNames: Record<LaneId, string> = {
+      1: l1.driver?.name ?? this.panelConfig.laneNames[1],
+      2: l2.driver?.name ?? this.panelConfig.laneNames[2],
+    };
+
+    this.panelConfig.laneNames = laneNames;
+    if (track) {
+      this.panelConfig.trackLengthMeters = track.lengthMeters;
+    }
+    savePanelConfig(this.panelConfig);
+
+    const snap = this.engine.updateConfig({
+      laneNames,
+      trackLengthMeters: track?.lengthMeters ?? this.panelConfig.trackLengthMeters,
+      scaleFactor: track?.scaleFactor ?? 43,
+    });
+    this.renderRaceSnapshot(snap);
+  }
+
+  private renderQuickTrackSelect(state: GarageStateBundle): void {
+    this.quickTrackSelect.innerHTML = state.tracks
+      .map(
+        (t) =>
+          `<option value="${escapeHtml(t.id)}"${t.id === state.assignments.activeTrackId ? ' selected' : ''}>${escapeHtml(t.name)} (${t.lengthMeters.toFixed(2)} m · 1:${t.scaleFactor})</option>`
+      )
+      .join('');
+  }
+
+  private renderGarageIdentity(state: GarageStateBundle): void {
+    for (const laneId of LANE_IDS) {
+      const ui = this.laneUi[laneId];
+      const { driver, car } = this.getLaneAssignedEntities(laneId, state);
+
+      if (driver) {
+        ui.dorsalBadge.textContent = `#${driver.number} ${driver.shortCode}`;
+        ui.dorsalBadge.style.backgroundColor = driver.badgeBg;
+        ui.dorsalBadge.style.color = driver.badgeText;
+        ui.name.textContent = driver.name;
+      }
+
+      if (car) {
+        ui.carName.textContent = car.name;
+        ui.carThumb.innerHTML = car.photoDataUrl
+          ? `<img class="race-car-thumb-img" src="${car.photoDataUrl}" alt="${escapeHtml(car.name)}" />`
+          : renderCarSilhouetteSvg('race-car-svg');
+        ui.maintBadge.hidden = !isCarMaintenanceDue(car);
+      } else {
+        ui.carName.textContent = 'Sin coche asignado';
+        ui.carThumb.innerHTML = renderCarSilhouetteSvg('race-car-svg');
+        ui.maintBadge.hidden = true;
+      }
+    }
+  }
+
+  private openLaneAssignDialog(lane: LaneId): void {
+    if (!this.garageState) {
+      return;
+    }
+    this.assigningLane = lane;
+    this.laneAssignTitleEl.textContent = `Asignar Carril ${lane}`;
+    const current = this.garageState.assignments[lane];
+
+    this.laneAssignDriverSelect.innerHTML = this.garageState.drivers
+      .map(
+        (d) =>
+          `<option value="${escapeHtml(d.id)}"${d.id === current.driverId ? ' selected' : ''}>#${d.number} ${escapeHtml(d.name)} (${escapeHtml(d.shortCode)})</option>`
+      )
+      .join('');
+
+    this.laneAssignCarSelect.innerHTML = this.garageState.cars
+      .map(
+        (c) =>
+          `<option value="${escapeHtml(c.id)}"${c.id === current.carId ? ' selected' : ''}>${escapeHtml(c.name)}${isCarMaintenanceDue(c) ? ' [Mantenimiento]' : ''}</option>`
+      )
+      .join('');
+
+    this.laneAssignDialog.showModal();
+  }
+
+  private renderLiveRecordHunt(snapshot: RaceSnapshot = this.engine.getSnapshot()): void {
+    if (!this.garageState) {
+      return;
+    }
+    const track = this.getActiveTrack();
+    if (!track) {
+      return;
+    }
+
+    this.liveHuntTrackNameEl.textContent = `${track.name} · ${track.lengthMeters.toFixed(2)} m`;
+
+    const ranking = buildRecordHuntTable({
+      track,
+      records: this.garageState.records,
+      cars: this.garageState.cars,
+      drivers: this.garageState.drivers,
+    });
+
+    const l1 = this.getLaneAssignedEntities(1, this.garageState);
+    const l2 = this.getLaneAssignedEntities(2, this.garageState);
+
+    const activeLanes: Partial<
+      Record<LaneId, { car: Car; driver: Driver | null; sessionBestLapMs: number | null }>
+    > = {};
+    if (l1.car) {
+      activeLanes[1] = {
+        car: l1.car,
+        driver: l1.driver,
+        sessionBestLapMs: snapshot.lanes[1].bestLapMs,
+      };
+    }
+    if (l2.car) {
+      activeLanes[2] = {
+        car: l2.car,
+        driver: l2.driver,
+        sessionBestLapMs: snapshot.lanes[2].bestLapMs,
+      };
+    }
+
+    const entries = evaluateLiveRecordHunt({
+      track,
+      ranking,
+      activeLanes,
+      limit: 5,
+    });
+
+    if (entries.length === 0) {
+      this.liveHuntListEl.innerHTML =
+        '<li class="live-hunt-empty">Aún sin récords en esta pista. ¡Completa una vuelta para estrenar la tabla!</li>';
+      return;
+    }
+
+    this.liveHuntListEl.innerHTML = entries
+      .map((entry) => {
+        const laneBadges = entry.activeLanes
+          .map((lane) => `<span class="live-lane-tag lane-tag-${lane}">C${lane}</span>`)
+          .join('');
+        const isActive = entry.activeLanes.length > 0;
+        const gapStr =
+          entry.position === 1 ? 'LÍDER' : `+${(entry.gapToFastestMs / 1000).toFixed(2)} s`;
+
+        return `
+          <li class="live-hunt-row${isActive ? ' is-active-car' : ''}${entry.isImprovedInSession ? ' is-improved' : ''}">
+            <span class="live-hunt-pos">${entry.position}º</span>
+            <div class="live-hunt-main">
+              <div class="live-hunt-name-line">
+                <strong>${escapeHtml(entry.car.name)}</strong>
+                ${laneBadges}
+              </div>
+              <span class="live-hunt-sub">
+                ${escapeHtml(entry.driver?.name ?? '—')} · ${Math.round(entry.scaleSpeedKmh)} km/h
+              </span>
+            </div>
+            <div class="live-hunt-times">
+              <span class="live-hunt-lap">${(entry.bestLapMs / 1000).toFixed(2)} s</span>
+              <span class="live-hunt-gap">${gapStr}</span>
+            </div>
+          </li>
+        `;
+      })
+      .join('');
+  }
+
+  private async attributeValidLap(
+    lane: LaneId,
+    lapTimeMs: number,
+    isRaceFinished: boolean
+  ): Promise<void> {
+    if (!this.garageService || this.destroyed) {
+      return;
+    }
+    try {
+      const outcome = await this.garageService.recordValidLap({ lane, lapTimeMs });
+      if (!outcome || this.destroyed) {
+        return;
+      }
+
+      if (!isRaceFinished) {
+        if (outcome.isNewTrackRecord) {
+          this.audio.playTrackRecord();
+          this.audio.announceTrackRecord(outcome.car.name);
+        } else if (outcome.isNewCarRecord) {
+          this.audio.playCarRecord();
+        }
+      }
+
+      await this.refreshGarageState();
+    } catch {
+      // No interrumpir el cronometraje ante errores de almacenamiento
+    }
+  }
+
+  private async attributeRaceFinish(winnerLane: LaneId): Promise<void> {
+    if (!this.garageService || this.destroyed) {
+      return;
+    }
+    try {
+      await this.garageService.recordRaceFinish(winnerLane);
+      await this.refreshGarageState();
+    } catch {
+      // No interrumpir el podio ante errores de almacenamiento
+    }
+  }
+
+  private switchTab(tab: PanelTabId): void {
+    this.activeTab = tab;
+    const status = this.engine.getStatus();
+    this.tabRaceLiveDot.hidden = !(tab !== 'race' && (status === 'RUNNING' || status === 'COUNTDOWN'));
+    for (const btn of this.tabButtons) {
+      const isSelected = btn.dataset.panelTab === tab;
+      btn.setAttribute('aria-selected', String(isSelected));
+      btn.tabIndex = isSelected ? 0 : -1;
+    }
+    for (const [id, panel] of Object.entries(this.tabPanels) as Array<[PanelTabId, HTMLElement]>) {
+      panel.hidden = id !== tab;
+    }
+    if (tab === 'race' && this.localCameraDrawerEl && !this.localCameraDrawerEl.hidden) {
+      this.localRoiOverlay?.updateLayout();
+    }
+    if (tab !== 'race' && this.garageState) {
+      // Asegura datos frescos al abrir vistas de gestión
+      this.garageView?.render(this.garageState);
+      this.driversView?.render(this.garageState);
+      this.recordHuntView?.render(this.garageState);
+    }
+  }
+
   private escapeHtml(value: string): string {
-    return value
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+    return escapeHtml(value);
   }
 
   public destroy(): void {
@@ -2294,6 +2912,9 @@ export class RacePanelView {
     }
     this.unsubscribes.length = 0;
 
+    this.garageView?.destroy();
+    this.driversView?.destroy();
+    this.recordHuntView?.destroy();
     this.localRoiOverlay?.destroy();
     this.sensorPort.stop();
     this.audio.destroy();

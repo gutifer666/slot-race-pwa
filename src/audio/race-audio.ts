@@ -153,6 +153,34 @@ export class RaceAudio {
     this.scheduleTone(ctx, 1318.5, now + 0.16, 0.18, 'triangle', 0.3);
   }
 
+  public playCarRecord(): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const ctx = this.prepareContext();
+    if (!ctx) {
+      return;
+    }
+    const now = ctx.currentTime;
+    this.scheduleTone(ctx, 880, now, 0.08, 'triangle', 0.24);
+    this.scheduleTone(ctx, 1174.66, now + 0.085, 0.15, 'triangle', 0.28);
+  }
+
+  public playTrackRecord(): void {
+    if (!this.soundEnabled) {
+      return;
+    }
+    const ctx = this.prepareContext();
+    if (!ctx) {
+      return;
+    }
+    const now = ctx.currentTime;
+    this.scheduleTone(ctx, 659.25, now, 0.08, 'triangle', 0.26);
+    this.scheduleTone(ctx, 880, now + 0.08, 0.08, 'triangle', 0.28);
+    this.scheduleTone(ctx, 1174.66, now + 0.16, 0.09, 'triangle', 0.3);
+    this.scheduleTone(ctx, 1567.98, now + 0.25, 0.26, 'triangle', 0.34);
+  }
+
   public playRedFlag(): void {
     if (!this.soundEnabled) {
       return;
@@ -290,6 +318,14 @@ export class RaceAudio {
 
   public announceFastestLap(driverName: string): void {
     this.enqueueSpeech(`¡Vuelta rápida, ${driverName}!`, 'normal');
+  }
+
+  public announceTrackRecord(carName: string): void {
+    this.enqueueSpeech(`¡Nuevo récord del circuito para ${carName}!`, 'normal');
+  }
+
+  public announceCarRecord(carName: string): void {
+    this.enqueueSpeech(`Nuevo récord personal para ${carName}`, 'normal');
   }
 
   public announceFinalLap(driverName: string): void {
