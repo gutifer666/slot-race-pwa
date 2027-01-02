@@ -121,8 +121,9 @@ export class DriversView {
               <button type="submit" class="btn btn-ghost btn-compact" aria-label="Cerrar diálogo">✕</button>
             </form>
           </div>
-          <form id="driver-edit-form" class="settings-modal-body">
-            <div class="photo-uploader">
+          <form id="driver-edit-form" class="dialog-form">
+            <div class="dialog-scroll-body">
+              <div class="photo-uploader">
               <div id="driver-avatar-preview" class="photo-preview photo-preview-avatar"></div>
               <div class="photo-uploader-actions">
                 <label class="btn btn-secondary btn-compact file-trigger">
@@ -174,8 +175,9 @@ export class DriversView {
             </div>
 
             <p id="driver-form-error" class="form-error-msg" role="alert" hidden></p>
+            </div>
 
-            <div class="dialog-form-actions">
+            <div class="dialog-footer dialog-footer-gap">
               <button type="button" class="btn btn-ghost btn-compact" data-close-driver-dialog>Cancelar</button>
               <button type="submit" class="btn btn-primary btn-compact">Guardar Piloto</button>
             </div>

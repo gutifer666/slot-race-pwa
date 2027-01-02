@@ -21,13 +21,16 @@ function supportsWebpEncode(): boolean {
   if (cachedWebpSupport !== null) {
     return cachedWebpSupport;
   }
+  const testCanvas = document.createElement('canvas');
   try {
-    const testCanvas = document.createElement('canvas');
     testCanvas.width = 2;
     testCanvas.height = 2;
     cachedWebpSupport = testCanvas.toDataURL('image/webp', 0.8).startsWith('data:image/webp');
   } catch {
     cachedWebpSupport = false;
+  } finally {
+    testCanvas.width = 0;
+    testCanvas.height = 0;
   }
   return cachedWebpSupport;
 }
@@ -35,13 +38,20 @@ function supportsWebpEncode(): boolean {
 function loadImageElement(file: File): Promise<HTMLImageElement> {
   return new Promise<HTMLImageElement>((resolve, reject) => {
     const url = URL.createObjectURL(file);
+    let revoked = false;
+    const revoke = (): void => {
+      if (!revoked) {
+        revoked = true;
+        URL.revokeObjectURL(url);
+      }
+    };
     const img = new Image();
     img.onload = () => {
-      URL.revokeObjectURL(url);
+      revoke();
       resolve(img);
     };
     img.onerror = () => {
-      URL.revokeObjectURL(url);
+      revoke();
       reject(new Error('No se pudo decodificar la imagen seleccionada.'));
     };
     img.src = url;
@@ -80,29 +90,31 @@ export async function compressImageFile(file: File, preset: ImagePreset): Promis
   let srcWidth: number;
   let srcHeight: number;
   let bitmap: ImageBitmap | null = null;
-
-  if (typeof createImageBitmap === 'function') {
-    try {
-      bitmap = await createImageBitmap(file);
-      source = bitmap;
-      srcWidth = bitmap.width;
-      srcHeight = bitmap.height;
-    } catch {
-      const img = await loadImageElement(file);
-      source = img;
-      srcWidth = img.naturalWidth || img.width;
-      srcHeight = img.naturalHeight || img.height;
-    }
-  } else {
-    const img = await loadImageElement(file);
-    source = img;
-    srcWidth = img.naturalWidth || img.width;
-    srcHeight = img.naturalHeight || img.height;
-  }
+  let imgEl: HTMLImageElement | null = null;
+  let canvas: HTMLCanvasElement | null = null;
 
   try {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file);
+        source = bitmap;
+        srcWidth = bitmap.width;
+        srcHeight = bitmap.height;
+      } catch {
+        imgEl = await loadImageElement(file);
+        source = imgEl;
+        srcWidth = imgEl.naturalWidth || imgEl.width;
+        srcHeight = imgEl.naturalHeight || imgEl.height;
+      }
+    } else {
+      imgEl = await loadImageElement(file);
+      source = imgEl;
+      srcWidth = imgEl.naturalWidth || imgEl.width;
+      srcHeight = imgEl.naturalHeight || imgEl.height;
+    }
+
     const { width, height } = computeTargetDimensions(srcWidth, srcHeight, maxWidth, maxHeight);
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
 
@@ -132,7 +144,19 @@ export async function compressImageFile(file: File, preset: ImagePreset): Promis
 
     return dataUrl;
   } finally {
-    bitmap?.close();
+    if (bitmap) {
+      bitmap.close();
+      bitmap = null;
+    }
+    if (imgEl) {
+      imgEl.src = '';
+      imgEl = null;
+    }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas = null;
+    }
   }
 }
 

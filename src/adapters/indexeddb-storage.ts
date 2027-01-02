@@ -18,6 +18,14 @@ const STORE_TRACKS = 'tracks';
 const STORE_RECORDS = 'records';
 const STORE_META = 'meta';
 
+const ALL_STORES = [
+  STORE_DRIVERS,
+  STORE_CARS,
+  STORE_TRACKS,
+  STORE_RECORDS,
+  STORE_META,
+];
+
 const META_ASSIGNMENTS_KEY = 'lane_assignments';
 
 interface MetaEntry {
@@ -40,32 +48,84 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-/**
- * Adaptador de persistencia IndexedDB nativo (sin dependencias externas) con
- * migración limpia por versión y transacciones atómicas para copias de seguridad.
- */
-export class IndexedDbGarageStorage implements GarageStoragePort {
-  private db: IDBDatabase | null = null;
-  private openPromise: Promise<IDBDatabase> | null = null;
-
-  public async init(): Promise<void> {
-    await this.getDb();
+function isConnectionClosingError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    if (typeof error === 'string') {
+      const lower = error.toLowerCase();
+      return (
+        lower.includes('closing') ||
+        lower.includes('closed') ||
+        lower.includes('connection')
+      );
+    }
+    return false;
   }
 
-  private getDb(): Promise<IDBDatabase> {
+  const candidate = error as { name?: unknown; message?: unknown };
+  if (candidate.name === 'InvalidStateError') {
+    return true;
+  }
+
+  if (typeof candidate.message === 'string') {
+    const msg = candidate.message.toLowerCase();
+    if (
+      msg.includes('closing') ||
+      msg.includes('closed') ||
+      msg.includes('connection')
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Adaptador de persistencia IndexedDB nativo (sin dependencias externas) con
+ * migración limpia por versión, reconexión automática ante cierres en segundo
+ * plano (Safari iPadOS/iOS) y transacciones atómicas para copias de seguridad.
+ */
+export class IndexedDbGarageStorage implements GarageStoragePort {
+  private readonly idbFactory: IDBFactory | undefined;
+  private db: IDBDatabase | null = null;
+  private dbPromise: Promise<IDBDatabase> | null = null;
+
+  constructor(idbFactory?: IDBFactory) {
+    this.idbFactory = idbFactory;
+  }
+
+  public async init(): Promise<void> {
+    await this.ensureOpen();
+  }
+
+  private resetConnection(): void {
+    this.db = null;
+    this.dbPromise = null;
+  }
+
+  private ensureOpen(): Promise<IDBDatabase> {
     if (this.db) {
       return Promise.resolve(this.db);
     }
-    if (this.openPromise) {
-      return this.openPromise;
+    if (this.dbPromise) {
+      return this.dbPromise;
     }
 
-    if (typeof indexedDB === 'undefined') {
+    const factory =
+      this.idbFactory ?? (typeof indexedDB !== 'undefined' ? indexedDB : undefined);
+    if (!factory) {
       return Promise.reject(new Error('IndexedDB no está disponible en este navegador.'));
     }
 
-    this.openPromise = new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
+    this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+      let request: IDBOpenDBRequest;
+      try {
+        request = factory.open(DB_NAME, DB_VERSION);
+      } catch (err) {
+        this.resetConnection();
+        reject(err);
+        return;
+      }
 
       request.onupgradeneeded = (event) => {
         const db = request.result;
@@ -94,54 +154,94 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
 
       request.onsuccess = () => {
         const db = request.result;
+        db.onclose = () => {
+          this.resetConnection();
+        };
         db.onversionchange = () => {
-          db.close();
-          this.db = null;
-          this.openPromise = null;
+          try {
+            db.close();
+          } catch {
+            // Ya cerrada
+          }
+          this.resetConnection();
         };
         this.db = db;
         resolve(db);
       };
 
       request.onerror = () => {
-        this.openPromise = null;
+        this.resetConnection();
         reject(request.error ?? new Error('No se pudo abrir la base de datos IndexedDB.'));
       };
     });
 
-    return this.openPromise;
+    return this.dbPromise;
   }
 
-  private async getAll<T>(storeName: string): Promise<T[]> {
-    const db = await this.getDb();
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const items = await requestToPromise(store.getAll() as IDBRequest<T[]>);
-    await transactionDone(tx);
-    return items;
+  /**
+   * Centraliza todas las transacciones de IndexedDB. Si Safari/WebKit cerró la
+   * conexión al pasar a segundo plano (p. ej. al abrir la cámara nativa), resetea
+   * la conexión, reabre IndexedDB y reintenta la operación una vez de forma transparente.
+   */
+  private async runWithTransaction<T>(
+    storeNames: string | string[],
+    mode: IDBTransactionMode,
+    executor: (tx: IDBTransaction) => Promise<T> | T
+  ): Promise<T> {
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let db: IDBDatabase | null = null;
+      try {
+        db = await this.ensureOpen();
+        const tx = db.transaction(storeNames, mode);
+        const donePromise = transactionDone(tx);
+        const result = await executor(tx);
+        await donePromise;
+        return result;
+      } catch (err) {
+        lastError = err;
+        if (attempt === 0 && isConnectionClosingError(err)) {
+          try {
+            db?.close();
+          } catch {
+            // Ignorar si ya está cerrando/cerrada
+          }
+          this.resetConnection();
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastError;
+  }
+
+  private getAll<T>(storeName: string): Promise<T[]> {
+    return this.runWithTransaction(storeName, 'readonly', (tx) => {
+      const store = tx.objectStore(storeName);
+      return requestToPromise(store.getAll() as IDBRequest<T[]>);
+    });
   }
 
   private async getByKey<T>(storeName: string, key: IDBValidKey): Promise<T | null> {
-    const db = await this.getDb();
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const item = await requestToPromise(store.get(key) as IDBRequest<T | undefined>);
-    await transactionDone(tx);
+    const item = await this.runWithTransaction(storeName, 'readonly', (tx) => {
+      const store = tx.objectStore(storeName);
+      return requestToPromise(store.get(key) as IDBRequest<T | undefined>);
+    });
     return item ?? null;
   }
 
-  private async putItem<T>(storeName: string, value: T): Promise<void> {
-    const db = await this.getDb();
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(value);
-    await transactionDone(tx);
+  private putItem<T>(storeName: string, value: T): Promise<void> {
+    return this.runWithTransaction(storeName, 'readwrite', (tx) => {
+      tx.objectStore(storeName).put(value);
+    });
   }
 
-  private async deleteKey(storeName: string, key: IDBValidKey): Promise<void> {
-    const db = await this.getDb();
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).delete(key);
-    await transactionDone(tx);
+  private deleteKey(storeName: string, key: IDBValidKey): Promise<void> {
+    return this.runWithTransaction(storeName, 'readwrite', (tx) => {
+      tx.objectStore(storeName).delete(key);
+    });
   }
 
   public async listDrivers(): Promise<Driver[]> {
@@ -196,17 +296,14 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
   }
 
   public async listRecords(trackId?: string): Promise<TrackRecord[]> {
-    const db = await this.getDb();
-    const tx = db.transaction(STORE_RECORDS, 'readonly');
-    const store = tx.objectStore(STORE_RECORDS);
-    let items: TrackRecord[];
-    if (trackId) {
-      const index = store.index('by_track');
-      items = await requestToPromise(index.getAll(trackId) as IDBRequest<TrackRecord[]>);
-    } else {
-      items = await requestToPromise(store.getAll() as IDBRequest<TrackRecord[]>);
-    }
-    await transactionDone(tx);
+    const items = await this.runWithTransaction(STORE_RECORDS, 'readonly', (tx) => {
+      const store = tx.objectStore(STORE_RECORDS);
+      if (trackId) {
+        const index = store.index('by_track');
+        return requestToPromise(index.getAll(trackId) as IDBRequest<TrackRecord[]>);
+      }
+      return requestToPromise(store.getAll() as IDBRequest<TrackRecord[]>);
+    });
     return items.sort((a, b) => a.bestLapMs - b.bestLapMs);
   }
 
@@ -218,43 +315,38 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
     return this.deleteKey(STORE_RECORDS, id);
   }
 
-  public async deleteRecordsByCar(trackId: string, carId: string): Promise<void> {
-    const db = await this.getDb();
-    const tx = db.transaction(STORE_RECORDS, 'readwrite');
-    const store = tx.objectStore(STORE_RECORDS);
-    const index = store.index('by_track_car');
-    const keys = await requestToPromise(index.getAllKeys([trackId, carId]));
-    for (const key of keys) {
-      store.delete(key);
-    }
-    await transactionDone(tx);
+  public deleteRecordsByCar(trackId: string, carId: string): Promise<void> {
+    return this.runWithTransaction(STORE_RECORDS, 'readwrite', async (tx) => {
+      const store = tx.objectStore(STORE_RECORDS);
+      const index = store.index('by_track_car');
+      const keys = await requestToPromise(index.getAllKeys([trackId, carId]));
+      for (const key of keys) {
+        store.delete(key);
+      }
+    });
   }
 
-  public async deleteRecordsByCarAllTracks(carId: string): Promise<void> {
-    const all = await this.listRecords();
-    const toDelete = all.filter((r) => r.carId === carId);
-    if (toDelete.length === 0) {
-      return;
-    }
-    const db = await this.getDb();
-    const tx = db.transaction(STORE_RECORDS, 'readwrite');
-    const store = tx.objectStore(STORE_RECORDS);
-    for (const rec of toDelete) {
-      store.delete(rec.id);
-    }
-    await transactionDone(tx);
+  public deleteRecordsByCarAllTracks(carId: string): Promise<void> {
+    return this.runWithTransaction(STORE_RECORDS, 'readwrite', async (tx) => {
+      const store = tx.objectStore(STORE_RECORDS);
+      const all = await requestToPromise(store.getAll() as IDBRequest<TrackRecord[]>);
+      for (const rec of all) {
+        if (rec.carId === carId) {
+          store.delete(rec.id);
+        }
+      }
+    });
   }
 
-  public async deleteRecordsByTrack(trackId: string): Promise<void> {
-    const db = await this.getDb();
-    const tx = db.transaction(STORE_RECORDS, 'readwrite');
-    const store = tx.objectStore(STORE_RECORDS);
-    const index = store.index('by_track');
-    const keys = await requestToPromise(index.getAllKeys(trackId));
-    for (const key of keys) {
-      store.delete(key);
-    }
-    await transactionDone(tx);
+  public deleteRecordsByTrack(trackId: string): Promise<void> {
+    return this.runWithTransaction(STORE_RECORDS, 'readwrite', async (tx) => {
+      const store = tx.objectStore(STORE_RECORDS);
+      const index = store.index('by_track');
+      const keys = await requestToPromise(index.getAllKeys(trackId));
+      for (const key of keys) {
+        store.delete(key);
+      }
+    });
   }
 
   public async getAssignments(): Promise<LaneAssignments | null> {
@@ -270,73 +362,76 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
     return this.putItem(STORE_META, entry);
   }
 
-  public async exportSnapshot(): Promise<GarageSnapshot> {
-    const [drivers, cars, tracks, records, assignments] = await Promise.all([
-      this.listDrivers(),
-      this.listCars(),
-      this.listTracks(),
-      this.listRecords(),
-      this.getAssignments(),
-    ]);
+  public exportSnapshot(): Promise<GarageSnapshot> {
+    return this.runWithTransaction(ALL_STORES, 'readonly', async (tx) => {
+      const [rawDrivers, rawCars, rawTracks, rawRecords, metaEntry] = await Promise.all([
+        requestToPromise(tx.objectStore(STORE_DRIVERS).getAll() as IDBRequest<Driver[]>),
+        requestToPromise(tx.objectStore(STORE_CARS).getAll() as IDBRequest<Car[]>),
+        requestToPromise(tx.objectStore(STORE_TRACKS).getAll() as IDBRequest<Track[]>),
+        requestToPromise(tx.objectStore(STORE_RECORDS).getAll() as IDBRequest<TrackRecord[]>),
+        requestToPromise(
+          tx.objectStore(STORE_META).get(META_ASSIGNMENTS_KEY) as IDBRequest<MetaEntry | undefined>
+        ),
+      ]);
 
-    const resolvedAssignments: LaneAssignments = assignments ?? {
-      1: { driverId: drivers[0]?.id ?? '', carId: cars[0]?.id ?? '' },
-      2: {
-        driverId: drivers[1]?.id ?? drivers[0]?.id ?? '',
-        carId: cars[1]?.id ?? cars[0]?.id ?? '',
-      },
-      activeTrackId: tracks[0]?.id ?? '',
-    };
+      const drivers = rawDrivers.sort((a, b) => a.createdAt - b.createdAt);
+      const cars = rawCars.sort((a, b) => a.createdAt - b.createdAt);
+      const tracks = rawTracks.sort((a, b) => a.createdAt - b.createdAt);
+      const records = rawRecords.sort((a, b) => a.bestLapMs - b.bestLapMs);
 
-    return {
-      version: 1,
-      exportedAt: Date.now(),
-      drivers,
-      cars,
-      tracks,
-      records,
-      assignments: resolvedAssignments,
-    };
+      const resolvedAssignments: LaneAssignments = metaEntry?.value ?? {
+        1: { driverId: drivers[0]?.id ?? '', carId: cars[0]?.id ?? '' },
+        2: {
+          driverId: drivers[1]?.id ?? drivers[0]?.id ?? '',
+          carId: cars[1]?.id ?? cars[0]?.id ?? '',
+        },
+        activeTrackId: tracks[0]?.id ?? '',
+      };
+
+      return {
+        version: 1,
+        exportedAt: Date.now(),
+        drivers,
+        cars,
+        tracks,
+        records,
+        assignments: resolvedAssignments,
+      };
+    });
   }
 
-  public async importSnapshot(snapshot: GarageSnapshot): Promise<void> {
-    const db = await this.getDb();
-    const tx = db.transaction(
-      [STORE_DRIVERS, STORE_CARS, STORE_TRACKS, STORE_RECORDS, STORE_META],
-      'readwrite'
-    );
+  public importSnapshot(snapshot: GarageSnapshot): Promise<void> {
+    return this.runWithTransaction(ALL_STORES, 'readwrite', (tx) => {
+      const driversStore = tx.objectStore(STORE_DRIVERS);
+      const carsStore = tx.objectStore(STORE_CARS);
+      const tracksStore = tx.objectStore(STORE_TRACKS);
+      const recordsStore = tx.objectStore(STORE_RECORDS);
+      const metaStore = tx.objectStore(STORE_META);
 
-    const driversStore = tx.objectStore(STORE_DRIVERS);
-    const carsStore = tx.objectStore(STORE_CARS);
-    const tracksStore = tx.objectStore(STORE_TRACKS);
-    const recordsStore = tx.objectStore(STORE_RECORDS);
-    const metaStore = tx.objectStore(STORE_META);
+      driversStore.clear();
+      carsStore.clear();
+      tracksStore.clear();
+      recordsStore.clear();
+      metaStore.clear();
 
-    driversStore.clear();
-    carsStore.clear();
-    tracksStore.clear();
-    recordsStore.clear();
-    metaStore.clear();
-
-    for (const driver of snapshot.drivers) {
-      driversStore.put(driver);
-    }
-    for (const car of snapshot.cars) {
-      carsStore.put(car);
-    }
-    for (const track of snapshot.tracks) {
-      tracksStore.put(track);
-    }
-    for (const record of snapshot.records) {
-      recordsStore.put(record);
-    }
-    const metaEntry: MetaEntry = {
-      key: META_ASSIGNMENTS_KEY,
-      value: snapshot.assignments,
-    };
-    metaStore.put(metaEntry);
-
-    await transactionDone(tx);
+      for (const driver of snapshot.drivers) {
+        driversStore.put(driver);
+      }
+      for (const car of snapshot.cars) {
+        carsStore.put(car);
+      }
+      for (const track of snapshot.tracks) {
+        tracksStore.put(track);
+      }
+      for (const record of snapshot.records) {
+        recordsStore.put(record);
+      }
+      const metaEntry: MetaEntry = {
+        key: META_ASSIGNMENTS_KEY,
+        value: snapshot.assignments,
+      };
+      metaStore.put(metaEntry);
+    });
   }
 }
 

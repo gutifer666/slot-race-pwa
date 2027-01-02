@@ -1169,7 +1169,8 @@
    * ========================================================================= */
   dialog.app-dialog {
     width: min(620px, calc(100vw - 24px));
-    max-block-size: calc(100dvh - 32px);
+    max-height: 90dvh;
+    max-block-size: min(90dvh, calc(100dvh - 24px));
     margin: auto;
     padding: 0;
     border: 1px solid var(--border-strong);
@@ -1198,12 +1199,14 @@
   }
 
   .dialog-header {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     padding: 16px 20px;
     border-bottom: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
   }
 
   .dialog-header h1 {
@@ -1211,11 +1214,47 @@
     font-weight: 800;
   }
 
-  .dialog-footer {
+  .dialog-form {
+    flex: 1 1 auto;
+    min-height: 0;
     display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .dialog-scroll-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .dialog-footer {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
     justify-content: flex-end;
     padding: 14px 20px;
     border-top: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
+  }
+
+  .dialog-footer-split {
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .dialog-footer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-inline-start: auto;
   }
 
   .pairing-modal-body {

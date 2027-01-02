@@ -197,8 +197,9 @@ export class RecordHuntView {
               <button type="submit" class="btn btn-ghost btn-compact" aria-label="Cerrar diálogo">✕</button>
             </form>
           </div>
-          <form id="rh-track-form" class="settings-modal-body">
-            <div class="photo-uploader">
+          <form id="rh-track-form" class="dialog-form">
+            <div class="dialog-scroll-body">
+              <div class="photo-uploader">
               <div id="track-photo-preview" class="photo-preview photo-preview-vehicle"></div>
               <div class="photo-uploader-actions">
                 <label class="btn btn-secondary btn-compact file-trigger">
@@ -232,12 +233,13 @@ export class RecordHuntView {
             </div>
 
             <p id="track-form-error" class="form-error-msg" role="alert" hidden></p>
+            </div>
 
-            <div class="dialog-form-actions dialog-form-actions-split">
+            <div class="dialog-footer dialog-footer-split">
               <button id="track-btn-delete" type="button" class="btn btn-ghost btn-compact btn-danger-text" hidden>
                 Eliminar pista
               </button>
-              <div class="dialog-form-actions">
+              <div class="dialog-footer-actions">
                 <button type="button" class="btn btn-ghost btn-compact" data-close-track-dialog>Cancelar</button>
                 <button type="submit" class="btn btn-primary btn-compact">Guardar Pista</button>
               </div>
