@@ -1,3 +1,4 @@
+import type { Championship, SavedRaceRecord } from './championship-types';
 import type { LaneId } from './sensor-port';
 
 export type CarScale = '1:43' | '1:32';
@@ -64,13 +65,15 @@ export interface LaneAssignments {
 }
 
 export interface GarageSnapshot {
-  version: 1;
+  version: 2;
   exportedAt: number;
   drivers: Driver[];
   cars: Car[];
   tracks: Track[];
   records: TrackRecord[];
   assignments: LaneAssignments;
+  championships: Championship[];
+  raceHistory: SavedRaceRecord[];
 }
 
 export interface DriverInput {

@@ -1,3 +1,4 @@
+import type { Championship, SavedRaceRecord } from './championship-types';
 import type {
   Car,
   Driver,
@@ -39,6 +40,19 @@ export interface GarageStoragePort {
   deleteRecordsByCar(trackId: string, carId: string): Promise<void>;
   deleteRecordsByCarAllTracks(carId: string): Promise<void>;
   deleteRecordsByTrack(trackId: string): Promise<void>;
+  clearAllRecords(): Promise<void>;
+
+  // Race History
+  listRaceHistory(): Promise<SavedRaceRecord[]>;
+  getRaceRecord(id: string): Promise<SavedRaceRecord | null>;
+  saveRaceRecord(race: SavedRaceRecord): Promise<void>;
+  deleteRaceRecord(id: string): Promise<void>;
+
+  // Championships
+  listChampionships(): Promise<Championship[]>;
+  getChampionship(id: string): Promise<Championship | null>;
+  saveChampionship(championship: Championship): Promise<void>;
+  deleteChampionship(id: string): Promise<void>;
 
   // Assignments & active track
   getAssignments(): Promise<LaneAssignments | null>;

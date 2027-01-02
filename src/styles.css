@@ -3487,4 +3487,395 @@
     .rh-table td:nth-child(7)::before { content: var(--label-7); }
     .rh-table td:nth-child(8)::before { content: var(--label-8); }
   }
+
+  /* =========================================================================
+   * Iteración 4A: Selector de Sensor, Modo Pruebas, Podio CSV y Torneos
+   * ========================================================================= */
+  .sensor-source-picker {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .panel-source-select {
+    max-inline-size: 215px;
+    font-weight: 700;
+  }
+
+  .test-mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-block-size: max(40px, var(--target-size));
+    padding-block: 6px;
+    padding-inline: 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
+    font-size: 0.84rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .test-mode-toggle.is-active {
+    border-color: rgb(245 158 11 / 0.85);
+    background-color: rgb(146 64 14 / 0.36);
+    color: #fef3c7;
+  }
+
+  .test-mode-banner {
+    padding-block: 9px;
+    padding-inline: 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgb(245 158 11 / 0.72);
+    background-color: rgb(120 53 15 / 0.34);
+    color: #fef3c7;
+    font-size: 0.88rem;
+    line-height: 1.4;
+  }
+
+  .test-mode-banner[hidden] {
+    display: none;
+  }
+
+  .keyboard-sim-banner {
+    padding-block: 8px;
+    padding-inline: 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgb(56 189 248 / 0.48);
+    background-color: rgb(14 116 144 / 0.22);
+    color: #e0f2fe;
+    font-size: 0.84rem;
+    line-height: 1.35;
+  }
+
+  .keyboard-sim-banner[hidden] {
+    display: none;
+  }
+
+  .podium-test-mode-note {
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgb(245 158 11 / 0.7);
+    background-color: rgb(120 53 15 / 0.35);
+    color: #fef3c7;
+    font-size: 0.86rem;
+    font-weight: 700;
+  }
+
+  .podium-test-mode-note[hidden] {
+    display: none;
+  }
+
+  .podium-champ-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background-color: rgb(9 13 20 / 0.55);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .podium-champ-box[hidden] {
+    display: none;
+  }
+
+  .podium-champ-feedback {
+    font-size: 0.86rem;
+    font-weight: 700;
+  }
+
+  .podium-champ-feedback.is-success {
+    color: #86efac;
+  }
+
+  .podium-champ-feedback.is-error {
+    color: #fca5a5;
+  }
+
+  .podium-champ-feedback[hidden] {
+    display: none;
+  }
+
+  .podium-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+
+  .rh-row-action-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  /* Vista de Torneos / Campeonatos */
+  .champ-workspace {
+    display: grid;
+    grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+
+  @media (max-width: 900px) {
+    .champ-workspace {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .champ-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .champ-section-heading {
+    font-size: 1rem;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+  }
+
+  .champ-subsection-heading {
+    margin: 0;
+    font-size: 0.94rem;
+    font-weight: 800;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .champ-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .champ-list-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px;
+    border-radius: var(--radius-lg);
+    border: 1.5px solid var(--border-subtle);
+    background: linear-gradient(180deg, var(--bg-surface), #0d1422);
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .champ-list-card:hover {
+    border-color: var(--border-strong);
+  }
+
+  .champ-list-card.is-selected {
+    border-color: var(--accent-brand);
+    box-shadow: 0 0 0 1px rgb(56 189 248 / 0.35);
+  }
+
+  .champ-list-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .champ-list-name {
+    font-size: 0.98rem;
+    font-weight: 800;
+  }
+
+  .champ-list-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+  }
+
+  .champ-list-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .champ-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .champ-detail-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
+  }
+
+  .champ-detail-title {
+    font-size: 1.2rem;
+    font-weight: 800;
+  }
+
+  .champ-detail-meta {
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    margin-top: 2px;
+  }
+
+  .champ-winner-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 14px 16px;
+    border-radius: var(--radius-lg);
+    border: 1.5px solid rgb(250 204 21 / 0.72);
+    background: linear-gradient(135deg, rgb(161 98 7 / 0.32), rgb(18 26 40 / 0.9));
+    color: #fef08a;
+  }
+
+  .champ-winner-eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: #fde047;
+  }
+
+  .champ-points-val {
+    font-size: 1.05rem;
+    color: var(--accent-brand);
+  }
+
+  .champ-standings-table {
+    --label-2: 'Piloto';
+    --label-3: 'Carreras';
+    --label-4: 'Victorias';
+    --label-5: 'VR';
+    --label-6: 'Mejor vuelta';
+    --label-7: 'Puntos';
+  }
+
+  .champ-history-table {
+    --label-2: 'Pista';
+    --label-3: 'Ganador';
+    --label-4: 'Vueltas';
+    --label-5: 'Mejor vuelta';
+    --label-6: 'Acciones';
+  }
+
+  .champ-rounds-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .champ-rounds-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .champ-round-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
+  }
+
+  .champ-round-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .champ-round-title-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .champ-round-date {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .champ-round-sub {
+    font-size: 0.84rem;
+    color: var(--text-secondary);
+  }
+
+  .champ-round-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .champ-history-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .champ-fieldset {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 12px;
+    margin: 0;
+    background-color: var(--bg-track);
+  }
+
+  .champ-fieldset legend {
+    padding-inline: 6px;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--text-secondary);
+  }
+
+  .champ-participants-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 8px;
+  }
+
+  .champ-participant-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
+    cursor: pointer;
+    font-size: 0.88rem;
+  }
+
+  .champ-participant-check input[type='checkbox'] {
+    inline-size: 18px;
+    block-size: 18px;
+  }
 }

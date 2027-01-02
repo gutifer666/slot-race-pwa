@@ -1,3 +1,4 @@
+import type { Championship, SavedRaceRecord } from '../core/championship-types';
 import type { GarageStoragePort } from '../core/garage-storage-port';
 import type {
   Car,
@@ -10,13 +11,15 @@ import type {
 import { InMemoryGarageStorage } from './memory-storage';
 
 const DB_NAME = 'slottimer-143-garage';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_DRIVERS = 'drivers';
 const STORE_CARS = 'cars';
 const STORE_TRACKS = 'tracks';
 const STORE_RECORDS = 'records';
 const STORE_META = 'meta';
+const STORE_CHAMPIONSHIPS = 'championships';
+const STORE_RACE_HISTORY = 'raceHistory';
 
 const ALL_STORES = [
   STORE_DRIVERS,
@@ -24,6 +27,8 @@ const ALL_STORES = [
   STORE_TRACKS,
   STORE_RECORDS,
   STORE_META,
+  STORE_CHAMPIONSHIPS,
+  STORE_RACE_HISTORY,
 ];
 
 const META_ASSIGNMENTS_KEY = 'lane_assignments';
@@ -148,6 +153,16 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
           }
           if (!db.objectStoreNames.contains(STORE_META)) {
             db.createObjectStore(STORE_META, { keyPath: 'key' });
+          }
+        }
+
+        if (oldVersion < 2) {
+          if (!db.objectStoreNames.contains(STORE_CHAMPIONSHIPS)) {
+            db.createObjectStore(STORE_CHAMPIONSHIPS, { keyPath: 'id' });
+          }
+          if (!db.objectStoreNames.contains(STORE_RACE_HISTORY)) {
+            const historyStore = db.createObjectStore(STORE_RACE_HISTORY, { keyPath: 'id' });
+            historyStore.createIndex('by_finished_at', 'finishedAt', { unique: false });
           }
         }
       };
@@ -349,6 +364,46 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
     });
   }
 
+  public clearAllRecords(): Promise<void> {
+    return this.runWithTransaction(STORE_RECORDS, 'readwrite', (tx) => {
+      tx.objectStore(STORE_RECORDS).clear();
+    });
+  }
+
+  public async listRaceHistory(): Promise<SavedRaceRecord[]> {
+    const list = await this.getAll<SavedRaceRecord>(STORE_RACE_HISTORY);
+    return list.sort((a, b) => b.finishedAt - a.finishedAt);
+  }
+
+  public getRaceRecord(id: string): Promise<SavedRaceRecord | null> {
+    return this.getByKey<SavedRaceRecord>(STORE_RACE_HISTORY, id);
+  }
+
+  public saveRaceRecord(race: SavedRaceRecord): Promise<void> {
+    return this.putItem(STORE_RACE_HISTORY, race);
+  }
+
+  public deleteRaceRecord(id: string): Promise<void> {
+    return this.deleteKey(STORE_RACE_HISTORY, id);
+  }
+
+  public async listChampionships(): Promise<Championship[]> {
+    const list = await this.getAll<Championship>(STORE_CHAMPIONSHIPS);
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public getChampionship(id: string): Promise<Championship | null> {
+    return this.getByKey<Championship>(STORE_CHAMPIONSHIPS, id);
+  }
+
+  public saveChampionship(championship: Championship): Promise<void> {
+    return this.putItem(STORE_CHAMPIONSHIPS, championship);
+  }
+
+  public deleteChampionship(id: string): Promise<void> {
+    return this.deleteKey(STORE_CHAMPIONSHIPS, id);
+  }
+
   public async getAssignments(): Promise<LaneAssignments | null> {
     const entry = await this.getByKey<MetaEntry>(STORE_META, META_ASSIGNMENTS_KEY);
     return entry?.value ?? null;
@@ -364,7 +419,15 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
 
   public exportSnapshot(): Promise<GarageSnapshot> {
     return this.runWithTransaction(ALL_STORES, 'readonly', async (tx) => {
-      const [rawDrivers, rawCars, rawTracks, rawRecords, metaEntry] = await Promise.all([
+      const [
+        rawDrivers,
+        rawCars,
+        rawTracks,
+        rawRecords,
+        metaEntry,
+        rawChampionships,
+        rawRaceHistory,
+      ] = await Promise.all([
         requestToPromise(tx.objectStore(STORE_DRIVERS).getAll() as IDBRequest<Driver[]>),
         requestToPromise(tx.objectStore(STORE_CARS).getAll() as IDBRequest<Car[]>),
         requestToPromise(tx.objectStore(STORE_TRACKS).getAll() as IDBRequest<Track[]>),
@@ -372,12 +435,20 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
         requestToPromise(
           tx.objectStore(STORE_META).get(META_ASSIGNMENTS_KEY) as IDBRequest<MetaEntry | undefined>
         ),
+        requestToPromise(
+          tx.objectStore(STORE_CHAMPIONSHIPS).getAll() as IDBRequest<Championship[]>
+        ),
+        requestToPromise(
+          tx.objectStore(STORE_RACE_HISTORY).getAll() as IDBRequest<SavedRaceRecord[]>
+        ),
       ]);
 
       const drivers = rawDrivers.sort((a, b) => a.createdAt - b.createdAt);
       const cars = rawCars.sort((a, b) => a.createdAt - b.createdAt);
       const tracks = rawTracks.sort((a, b) => a.createdAt - b.createdAt);
       const records = rawRecords.sort((a, b) => a.bestLapMs - b.bestLapMs);
+      const championships = rawChampionships.sort((a, b) => b.createdAt - a.createdAt);
+      const raceHistory = rawRaceHistory.sort((a, b) => b.finishedAt - a.finishedAt);
 
       const resolvedAssignments: LaneAssignments = metaEntry?.value ?? {
         1: { driverId: drivers[0]?.id ?? '', carId: cars[0]?.id ?? '' },
@@ -389,13 +460,15 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
       };
 
       return {
-        version: 1,
+        version: 2,
         exportedAt: Date.now(),
         drivers,
         cars,
         tracks,
         records,
         assignments: resolvedAssignments,
+        championships,
+        raceHistory,
       };
     });
   }
@@ -407,12 +480,16 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
       const tracksStore = tx.objectStore(STORE_TRACKS);
       const recordsStore = tx.objectStore(STORE_RECORDS);
       const metaStore = tx.objectStore(STORE_META);
+      const championshipsStore = tx.objectStore(STORE_CHAMPIONSHIPS);
+      const raceHistoryStore = tx.objectStore(STORE_RACE_HISTORY);
 
       driversStore.clear();
       carsStore.clear();
       tracksStore.clear();
       recordsStore.clear();
       metaStore.clear();
+      championshipsStore.clear();
+      raceHistoryStore.clear();
 
       for (const driver of snapshot.drivers) {
         driversStore.put(driver);
@@ -425,6 +502,12 @@ export class IndexedDbGarageStorage implements GarageStoragePort {
       }
       for (const record of snapshot.records) {
         recordsStore.put(record);
+      }
+      for (const championship of snapshot.championships) {
+        championshipsStore.put(championship);
+      }
+      for (const race of snapshot.raceHistory) {
+        raceHistoryStore.put(race);
       }
       const metaEntry: MetaEntry = {
         key: META_ASSIGNMENTS_KEY,

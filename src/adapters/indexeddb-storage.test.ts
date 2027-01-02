@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import type { Car } from '../core/garage-types';
+import type { Championship, SavedRaceRecord } from '../core/championship-types';
+import type { Car, Driver, Track, TrackRecord } from '../core/garage-types';
 import { IndexedDbGarageStorage } from './indexeddb-storage';
 
 interface MockStoreSchema {
   keyPath: string;
   data: Map<string, unknown>;
+}
+
+interface MockIdbOptions {
+  initialVersion?: number;
+  seedStores?: Record<string, { keyPath: string; items: Record<string, unknown>[] }>;
 }
 
 interface MockDatabaseHandle {
@@ -18,16 +24,31 @@ interface MockDatabaseHandle {
 
 /**
  * Factory ligero en memoria que simula IDBFactory / IDBDatabase / IDBTransaction
- * para probar cierres inesperados de conexión en segundo plano (Safari iPadOS).
+ * para probar migraciones de esquema v1 -> v2 y cierres inesperados de conexión
+ * en segundo plano (Safari iPadOS).
  */
-function createMockIdbEnvironment(): {
+function createMockIdbEnvironment(options: MockIdbOptions = {}): {
   factory: IDBFactory;
   getOpenCount: () => number;
   getLatestDb: () => MockDatabaseHandle;
+  getUpgradeHistory: () => Array<{ oldVersion: number; newVersion: number }>;
+  getStoreNames: () => string[];
 } {
   const stores = new Map<string, MockStoreSchema>();
+  let currentVersion = options.initialVersion ?? 0;
   let openCount = 0;
   let latestHandle: MockDatabaseHandle | null = null;
+  const upgradeHistory: Array<{ oldVersion: number; newVersion: number }> = [];
+
+  if (options.seedStores) {
+    for (const [name, seed] of Object.entries(options.seedStores)) {
+      const data = new Map<string, unknown>();
+      for (const item of seed.items) {
+        data.set(String(item[seed.keyPath]), structuredClone(item));
+      }
+      stores.set(name, { keyPath: seed.keyPath, data });
+    }
+  }
 
   function ensureStore(name: string, keyPath: string): MockStoreSchema {
     let schema = stores.get(name);
@@ -186,9 +207,9 @@ function createMockIdbEnvironment(): {
   }
 
   const factory = {
-    open(_name: string, _version?: number): IDBOpenDBRequest {
+    open(_name: string, version?: number): IDBOpenDBRequest {
       openCount += 1;
-      const isFirstOpen = openCount === 1;
+      const requestedVersion = version ?? Math.max(1, currentVersion);
       const handle = createDatabaseHandle(openCount);
       latestHandle = handle;
 
@@ -201,8 +222,14 @@ function createMockIdbEnvironment(): {
       };
 
       queueMicrotask(() => {
-        if (isFirstOpen) {
-          req.onupgradeneeded?.({ oldVersion: 0 } as IDBVersionChangeEvent);
+        if (requestedVersion > currentVersion) {
+          const oldVersion = currentVersion;
+          currentVersion = requestedVersion;
+          upgradeHistory.push({ oldVersion, newVersion: requestedVersion });
+          req.onupgradeneeded?.({
+            oldVersion,
+            newVersion: requestedVersion,
+          } as IDBVersionChangeEvent);
         }
         req.onsuccess?.(new Event('success'));
       });
@@ -220,6 +247,8 @@ function createMockIdbEnvironment(): {
       }
       return latestHandle;
     },
+    getUpgradeHistory: () => [...upgradeHistory],
+    getStoreNames: () => Array.from(stores.keys()),
   };
 }
 
@@ -325,5 +354,124 @@ describe('IndexedDbGarageStorage (reconexión automática Safari iPadOS)', () =>
       /Quota exceeded/
     );
     expect(env.getOpenCount()).toBe(2);
+  });
+
+  it('migra de forma segura de v1 a v2 creando championships y raceHistory sin borrar datos v1 y manteniendo reconexión Safari', async () => {
+    const v1Car = makeSampleCar({
+      id: 'car-v1',
+      name: 'Audi RS3 v1',
+      photoDataUrl: 'data:image/jpeg;base64,V1PHOTO',
+    });
+    const v1Driver: Driver = {
+      id: 'driver-v1',
+      name: 'Piloto v1',
+      shortCode: 'PV1',
+      number: 1,
+      badgeBg: '#0ea5e9',
+      badgeText: '#031522',
+      totalLaps: 42,
+      totalRaces: 3,
+      wins: 2,
+      createdAt: 1000,
+    };
+    const v1Track: Track = {
+      id: 'track-v1',
+      name: 'Pista v1',
+      lengthMeters: 5.36,
+      scaleFactor: 43,
+      createdAt: 1000,
+    };
+    const v1Record: TrackRecord = {
+      id: 'rec-v1',
+      trackId: v1Track.id,
+      carId: v1Car.id,
+      driverId: v1Driver.id,
+      bestLapMs: 3420,
+      achievedAt: 2000,
+    };
+
+    const env = createMockIdbEnvironment({
+      initialVersion: 1,
+      seedStores: {
+        drivers: { keyPath: 'id', items: [v1Driver as unknown as Record<string, unknown>] },
+        cars: { keyPath: 'id', items: [v1Car as unknown as Record<string, unknown>] },
+        tracks: { keyPath: 'id', items: [v1Track as unknown as Record<string, unknown>] },
+        records: { keyPath: 'id', items: [v1Record as unknown as Record<string, unknown>] },
+        meta: {
+          keyPath: 'key',
+          items: [
+            {
+              key: 'lane_assignments',
+              value: {
+                1: { driverId: v1Driver.id, carId: v1Car.id },
+                2: { driverId: v1Driver.id, carId: v1Car.id },
+                activeTrackId: v1Track.id,
+              },
+            },
+          ],
+        },
+      },
+    });
+
+    const storage = new IndexedDbGarageStorage(env.factory);
+    await storage.init();
+
+    // Verifica migración v1 -> v2 y creación de nuevos stores sin perder datos v1
+    expect(env.getUpgradeHistory()).toEqual([{ oldVersion: 1, newVersion: 2 }]);
+    expect(env.getStoreNames()).toEqual(
+      expect.arrayContaining(['drivers', 'cars', 'tracks', 'records', 'meta', 'championships', 'raceHistory'])
+    );
+
+    expect(await storage.listCars()).toEqual([v1Car]);
+    expect(await storage.listDrivers()).toEqual([v1Driver]);
+    expect(await storage.listTracks()).toEqual([v1Track]);
+    expect(await storage.listRecords()).toEqual([v1Record]);
+
+    // Prueba reconexión automática Safari iPadOS sobre los nuevos stores v2
+    const champ: Championship = {
+      id: 'champ-v2',
+      name: 'Copa Migrada',
+      participantDriverIds: [v1Driver.id],
+      targetRounds: 5,
+      pointsTable: [10, 6],
+      fastestLapBonus: 1,
+      status: 'ACTIVE',
+      roundRaceIds: [],
+      createdAt: 5000,
+    };
+    const race: SavedRaceRecord = {
+      id: 'race-v2',
+      finishedAt: 6000,
+      trackId: v1Track.id,
+      trackName: v1Track.name,
+      trackLengthMeters: 5.36,
+      scaleFactor: 43,
+      targetLaps: 10,
+      fuelEnabled: true,
+      winnerLane: 1,
+      winnerDriverId: v1Driver.id,
+      fastestLapMs: 3420,
+      fastestLapDriverId: v1Driver.id,
+      participants: [],
+      laps: [],
+    };
+
+    env.getLatestDb().failNextTransactionWith(
+      new DOMException('The database connection is closing.', 'InvalidStateError')
+    );
+    await storage.saveChampionship(champ);
+    expect(env.getOpenCount()).toBe(2);
+    expect(await storage.listChampionships()).toEqual([champ]);
+
+    env.getLatestDb().triggerClose();
+    await storage.saveRaceRecord(race);
+    expect(env.getOpenCount()).toBe(3);
+    expect(await storage.listRaceHistory()).toEqual([race]);
+
+    // clearAllRecords limpia solo records manteniendo intactos los demás stores
+    await storage.clearAllRecords();
+    expect(await storage.listRecords()).toEqual([]);
+    expect(await storage.listCars()).toEqual([v1Car]);
+    expect(await storage.listChampionships()).toEqual([champ]);
   });
 });

@@ -1,3 +1,17 @@
+import {
+  addRaceToChampionship,
+  removeRaceFromChampionship,
+  resolveChampionshipStatus,
+  sanitizePointsTable,
+} from './championship-engine';
+import {
+  DEFAULT_FASTEST_LAP_BONUS,
+  type Championship,
+  type ChampionshipInput,
+  type SavedLapEntry,
+  type SavedRaceParticipant,
+  type SavedRaceRecord,
+} from './championship-types';
 import type { GarageStoragePort } from './garage-storage-port';
 import {
   DEFAULT_DRIVER_BADGE_BG,
@@ -40,6 +54,8 @@ export interface GarageStateBundle {
   tracks: Track[];
   records: TrackRecord[];
   assignments: LaneAssignments;
+  championships: Championship[];
+  raceHistory: SavedRaceRecord[];
 }
 
 const SEED_TRACK_ID = 'track-speed-race';
@@ -81,8 +97,10 @@ export function validateGarageSnapshot(raw: unknown): GarageSnapshot {
     throw new Error('El archivo de copia de seguridad no es un objeto JSON válido.');
   }
 
-  if (raw.version !== 1) {
-    throw new Error('Versión de copia de seguridad no soportada (se esperaba version: 1).');
+  if (raw.version !== 1 && raw.version !== 2) {
+    throw new Error(
+      'Versión de copia de seguridad no soportada (se esperaba version: 1 o version: 2).'
+    );
   }
 
   if (!isFiniteNumber(raw.exportedAt)) {
@@ -247,8 +265,134 @@ export function validateGarageSnapshot(raw: unknown): GarageSnapshot {
       ? raw.assignments.activeTrackId.trim()
       : tracks[0].id;
 
+  let championships: Championship[] = [];
+  let raceHistory: SavedRaceRecord[] = [];
+
+  if (raw.version === 2) {
+    if (raw.championships !== undefined && !Array.isArray(raw.championships)) {
+      throw new Error('El campo championships debe ser una lista válida.');
+    }
+    if (raw.raceHistory !== undefined && !Array.isArray(raw.raceHistory)) {
+      throw new Error('El campo raceHistory debe ser una lista válida.');
+    }
+
+    championships = (raw.championships ?? []).map((item, idx) => {
+      if (!isObject(item) || !isNonEmptyString(item.id) || !isNonEmptyString(item.name)) {
+        throw new Error(`Campeonato inválido en la posición ${idx + 1}.`);
+      }
+      const participantDriverIds = Array.isArray(item.participantDriverIds)
+        ? item.participantDriverIds
+            .filter((d): d is string => isNonEmptyString(d))
+            .map((d) => d.trim())
+        : [];
+      const roundRaceIds = Array.isArray(item.roundRaceIds)
+        ? Array.from(
+            new Set(
+              item.roundRaceIds
+                .filter((r): r is string => isNonEmptyString(r))
+                .map((r) => r.trim())
+            )
+          )
+        : [];
+      const rawPoints = Array.isArray(item.pointsTable)
+        ? item.pointsTable.filter((p): p is number => isFiniteNumber(p) && p >= 0)
+        : [10, 6];
+      const targetRounds =
+        isFiniteNumber(item.targetRounds) && item.targetRounds >= 1
+          ? Math.round(item.targetRounds)
+          : null;
+      const fastestLapBonus =
+        isFiniteNumber(item.fastestLapBonus) && item.fastestLapBonus >= 0
+          ? Math.round(item.fastestLapBonus * 100) / 100
+          : DEFAULT_FASTEST_LAP_BONUS;
+      const rawStatus = item.status === 'COMPLETED' ? 'COMPLETED' : 'ACTIVE';
+
+      const base: Championship = {
+        id: item.id.trim(),
+        name: item.name.trim().slice(0, 64),
+        participantDriverIds,
+        targetRounds,
+        pointsTable: sanitizePointsTable(rawPoints),
+        fastestLapBonus,
+        status: rawStatus,
+        roundRaceIds,
+        createdAt: isFiniteNumber(item.createdAt) ? item.createdAt : Date.now(),
+      };
+      return {
+        ...base,
+        status: resolveChampionshipStatus(base),
+      };
+    });
+
+    raceHistory = (raw.raceHistory ?? []).map((item, idx) => {
+      if (
+        !isObject(item) ||
+        !isNonEmptyString(item.id) ||
+        !isNonEmptyString(item.trackId) ||
+        !isNonEmptyString(item.trackName) ||
+        !Array.isArray(item.participants) ||
+        !Array.isArray(item.laps)
+      ) {
+        throw new Error(`Carrera en historial inválida en la posición ${idx + 1}.`);
+      }
+
+      const participants: SavedRaceParticipant[] = item.participants
+        .filter((p): p is Record<string, unknown> => isObject(p))
+        .map((p, pIdx) => ({
+          lane: p.lane === 2 ? 2 : 1,
+          driverId: isNonEmptyString(p.driverId) ? p.driverId.trim() : '',
+          carId: isNonEmptyString(p.carId) ? p.carId.trim() : '',
+          position: isFiniteNumber(p.position) ? Math.max(1, Math.round(p.position)) : pIdx + 1,
+          laps: isFiniteNumber(p.laps) ? Math.max(0, Math.round(p.laps)) : 0,
+          totalTimeMs: isFiniteNumber(p.totalTimeMs) ? Math.max(0, p.totalTimeMs) : 0,
+          bestLapMs: isFiniteNumber(p.bestLapMs) && p.bestLapMs > 0 ? p.bestLapMs : null,
+          pitStopsCount: isFiniteNumber(p.pitStopsCount)
+            ? Math.max(0, Math.round(p.pitStopsCount))
+            : 0,
+          isDnf: typeof p.isDnf === 'boolean' ? p.isDnf : false,
+        }));
+
+      const laps: SavedLapEntry[] = item.laps
+        .filter((l): l is Record<string, unknown> => isObject(l))
+        .map((l, lIdx) => ({
+          lapNumber: isFiniteNumber(l.lapNumber) ? Math.max(1, Math.round(l.lapNumber)) : lIdx + 1,
+          lane: l.lane === 2 ? 2 : 1,
+          driverId: isNonEmptyString(l.driverId) ? l.driverId.trim() : '',
+          carId: isNonEmptyString(l.carId) ? l.carId.trim() : '',
+          lapTimeMs: isFiniteNumber(l.lapTimeMs) && l.lapTimeMs > 0 ? l.lapTimeMs : 0,
+          scaleSpeedKmh: isFiniteNumber(l.scaleSpeedKmh) ? l.scaleSpeedKmh : null,
+          fuelPctAfter: isFiniteNumber(l.fuelPctAfter) ? l.fuelPctAfter : null,
+          wasInPit: typeof l.wasInPit === 'boolean' ? l.wasInPit : false,
+        }));
+
+      return {
+        id: item.id.trim(),
+        finishedAt: isFiniteNumber(item.finishedAt) ? item.finishedAt : Date.now(),
+        trackId: item.trackId.trim(),
+        trackName: item.trackName.trim().slice(0, 64),
+        trackLengthMeters: sanitizeTrackLength(
+          isFiniteNumber(item.trackLengthMeters) ? item.trackLengthMeters : DEFAULT_TRACK_LENGTH_M
+        ),
+        scaleFactor: sanitizeScaleFactor(
+          isFiniteNumber(item.scaleFactor) ? item.scaleFactor : DEFAULT_TRACK_SCALE_FACTOR
+        ),
+        targetLaps: isFiniteNumber(item.targetLaps) ? Math.max(1, Math.round(item.targetLaps)) : 1,
+        fuelEnabled: typeof item.fuelEnabled === 'boolean' ? item.fuelEnabled : false,
+        winnerLane: item.winnerLane === 2 ? 2 : 1,
+        winnerDriverId: isNonEmptyString(item.winnerDriverId) ? item.winnerDriverId.trim() : '',
+        fastestLapMs:
+          isFiniteNumber(item.fastestLapMs) && item.fastestLapMs > 0 ? item.fastestLapMs : null,
+        fastestLapDriverId: isNonEmptyString(item.fastestLapDriverId)
+          ? item.fastestLapDriverId.trim()
+          : null,
+        participants,
+        laps,
+      };
+    });
+  }
+
   return {
-    version: 1,
+    version: 2,
     exportedAt: raw.exportedAt,
     drivers,
     cars,
@@ -259,6 +403,8 @@ export function validateGarageSnapshot(raw: unknown): GarageSnapshot {
       2: { driverId: lane2DriverId, carId: lane2CarId },
       activeTrackId,
     },
+    championships,
+    raceHistory,
   };
 }
 
@@ -379,22 +525,28 @@ export class GarageService {
       }
 
       const assignments = await this.reconcileAssignmentsInternal(drivers, cars, tracks);
-      const records = await this.storage.listRecords();
+      const [records, championships, raceHistory] = await Promise.all([
+        this.storage.listRecords(),
+        this.storage.listChampionships(),
+        this.storage.listRaceHistory(),
+      ]);
 
-      return { drivers, cars, tracks, records, assignments };
+      return { drivers, cars, tracks, records, assignments, championships, raceHistory };
     });
   }
 
   public async getState(): Promise<GarageStateBundle> {
     await this.writeQueue;
-    const [drivers, cars, tracks, records] = await Promise.all([
+    const [drivers, cars, tracks, records, championships, raceHistory] = await Promise.all([
       this.storage.listDrivers(),
       this.storage.listCars(),
       this.storage.listTracks(),
       this.storage.listRecords(),
+      this.storage.listChampionships(),
+      this.storage.listRaceHistory(),
     ]);
     const assignments = await this.reconcileAssignmentsInternal(drivers, cars, tracks);
-    return { drivers, cars, tracks, records, assignments };
+    return { drivers, cars, tracks, records, assignments, championships, raceHistory };
   }
 
   public async listDrivers(): Promise<Driver[]> {
@@ -879,6 +1031,147 @@ export class GarageService {
     });
   }
 
+  public clearCarRecords(carId: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.storage.deleteRecordsByCarAllTracks(carId);
+    });
+  }
+
+  public clearTrackRecords(trackId: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.storage.deleteRecordsByTrack(trackId);
+    });
+  }
+
+  public clearAllRecords(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.storage.clearAllRecords();
+    });
+  }
+
+  // =========================================================================
+  // Historial de Carreras y Campeonatos (Iteración 4A)
+  // =========================================================================
+
+  public async listRaceHistory(): Promise<SavedRaceRecord[]> {
+    await this.writeQueue;
+    return this.storage.listRaceHistory();
+  }
+
+  public saveRaceRecord(race: SavedRaceRecord): Promise<SavedRaceRecord> {
+    return this.enqueue(async () => {
+      const normalized: SavedRaceRecord = {
+        ...race,
+        id: race.id.trim() || generateId('race'),
+      };
+      await this.storage.saveRaceRecord(normalized);
+      return normalized;
+    });
+  }
+
+  public deleteRaceRecord(raceId: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.storage.deleteRaceRecord(raceId);
+      const championships = await this.storage.listChampionships();
+      for (const championship of championships) {
+        if (championship.roundRaceIds.includes(raceId)) {
+          const updated = removeRaceFromChampionship(championship, raceId);
+          await this.storage.saveChampionship(updated);
+        }
+      }
+    });
+  }
+
+  public async listChampionships(): Promise<Championship[]> {
+    await this.writeQueue;
+    return this.storage.listChampionships();
+  }
+
+  public createChampionship(input: ChampionshipInput): Promise<Championship> {
+    return this.enqueue(async () => {
+      const name = input.name.trim().slice(0, 64);
+      if (!name) {
+        throw new Error('El nombre del campeonato es obligatorio.');
+      }
+      const participants = Array.from(
+        new Set(input.participantDriverIds.map((id) => id.trim()).filter(Boolean))
+      );
+      if (participants.length === 0) {
+        throw new Error('Selecciona al menos un piloto participante.');
+      }
+      const pointsTable = sanitizePointsTable(input.pointsTable);
+      const targetRounds =
+        input.targetRounds !== undefined &&
+        input.targetRounds !== null &&
+        Number.isFinite(input.targetRounds) &&
+        input.targetRounds >= 1
+          ? Math.round(input.targetRounds)
+          : null;
+      const fastestLapBonus =
+        input.fastestLapBonus !== undefined &&
+        Number.isFinite(input.fastestLapBonus) &&
+        input.fastestLapBonus >= 0
+          ? Math.round(input.fastestLapBonus * 100) / 100
+          : DEFAULT_FASTEST_LAP_BONUS;
+
+      const championship: Championship = {
+        id: generateId('champ'),
+        name,
+        participantDriverIds: participants,
+        targetRounds,
+        pointsTable,
+        fastestLapBonus,
+        status: 'ACTIVE',
+        roundRaceIds: [],
+        createdAt: this.now(),
+      };
+      await this.storage.saveChampionship(championship);
+      return championship;
+    });
+  }
+
+  public deleteChampionship(id: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.storage.deleteChampionship(id);
+    });
+  }
+
+  public registerRaceInChampionship(
+    championshipId: string,
+    raceId: string
+  ): Promise<Championship> {
+    return this.enqueue(async () => {
+      const [championship, race] = await Promise.all([
+        this.storage.getChampionship(championshipId),
+        this.storage.getRaceRecord(raceId),
+      ]);
+      if (!championship) {
+        throw new Error(`Campeonato no encontrado: ${championshipId}`);
+      }
+      if (!race) {
+        throw new Error(`Carrera no encontrada en el historial: ${raceId}`);
+      }
+      const updated = addRaceToChampionship(championship, race.id);
+      await this.storage.saveChampionship(updated);
+      return updated;
+    });
+  }
+
+  public removeRoundFromChampionship(
+    championshipId: string,
+    raceId: string
+  ): Promise<Championship> {
+    return this.enqueue(async () => {
+      const championship = await this.storage.getChampionship(championshipId);
+      if (!championship) {
+        throw new Error(`Campeonato no encontrado: ${championshipId}`);
+      }
+      const updated = removeRaceFromChampionship(championship, raceId);
+      await this.storage.saveChampionship(updated);
+      return updated;
+    });
+  }
+
   public async getRecordHuntTable(
     trackId: string,
     filter?: RecordHuntFilter
@@ -905,7 +1198,7 @@ export class GarageService {
     const snapshot = await this.storage.exportSnapshot();
     return {
       ...snapshot,
-      version: 1,
+      version: 2,
       exportedAt: this.now(),
     };
   }

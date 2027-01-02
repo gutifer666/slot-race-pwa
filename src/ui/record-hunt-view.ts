@@ -1,3 +1,4 @@
+import { exportRecordHuntToCsv } from '../core/csv-exporter';
 import type { GarageService, GarageStateBundle } from '../core/garage-service';
 import {
   DEFAULT_TRACK_LENGTH_M,
@@ -9,7 +10,9 @@ import {
   extractUniqueBrands,
   extractUniqueCategories,
   type MagnetFilter,
+  type RecordHuntRow,
 } from '../core/record-hunt';
+import { downloadCsv } from './csv-download';
 import {
   attachDialogLightDismiss,
   compressImageFile,
@@ -22,6 +25,12 @@ export interface RecordHuntViewOptions {
   service: GarageService;
   onStateChanged: () => Promise<void>;
 }
+
+type PendingResetAction =
+  | { kind: 'single'; id: string; carName: string; lapLabel: string }
+  | { kind: 'car'; carId: string; carName: string }
+  | { kind: 'track'; trackId: string; trackName: string }
+  | { kind: 'all' };
 
 function formatLapSec(ms: number): string {
   return `${(ms / 1000).toFixed(2)} s`;
@@ -63,13 +72,17 @@ export class RecordHuntView {
 
   private editingTrackId: string | null = null;
   private draftTrackPhoto: string | undefined = undefined;
-  private pendingDeleteRecord: { id: string; carName: string; lapLabel: string } | null = null;
+  private pendingReset: PendingResetAction | null = null;
+  private currentRows: RecordHuntRow[] = [];
 
   private readonly feedbackEl: HTMLDivElement;
   private readonly trackSelect: HTMLSelectElement;
   private readonly trackMetaEl: HTMLSpanElement;
   private readonly editTrackBtn: HTMLButtonElement;
   private readonly addTrackBtn: HTMLButtonElement;
+  private readonly exportCsvBtn: HTMLButtonElement;
+  private readonly resetTrackBtn: HTMLButtonElement;
+  private readonly resetAllBtn: HTMLButtonElement;
 
   private readonly selectCategory: HTMLSelectElement;
   private readonly selectBrand: HTMLSelectElement;
@@ -92,8 +105,9 @@ export class RecordHuntView {
   private readonly btnDeleteTrack: HTMLButtonElement;
   private readonly trackFormError: HTMLParagraphElement;
 
-  // Modal Borrar Récord
+  // Modal Borrar / Resetear Récords
   private readonly confirmDialog: HTMLDialogElement;
+  private readonly confirmTitleEl: HTMLHeadingElement;
   private readonly confirmMessageEl: HTMLParagraphElement;
   private readonly confirmDeleteBtn: HTMLButtonElement;
 
@@ -109,6 +123,9 @@ export class RecordHuntView {
     this.trackMetaEl = this.q<HTMLSpanElement>('#rh-track-meta');
     this.editTrackBtn = this.q<HTMLButtonElement>('#rh-btn-edit-track');
     this.addTrackBtn = this.q<HTMLButtonElement>('#rh-btn-add-track');
+    this.exportCsvBtn = this.q<HTMLButtonElement>('#rh-btn-export-csv');
+    this.resetTrackBtn = this.q<HTMLButtonElement>('#rh-btn-reset-track');
+    this.resetAllBtn = this.q<HTMLButtonElement>('#rh-btn-reset-all');
 
     this.selectCategory = this.q<HTMLSelectElement>('#rh-filter-category');
     this.selectBrand = this.q<HTMLSelectElement>('#rh-filter-brand');
@@ -131,6 +148,7 @@ export class RecordHuntView {
     this.trackFormError = this.q<HTMLParagraphElement>('#track-form-error');
 
     this.confirmDialog = this.q<HTMLDialogElement>('#rh-confirm-dialog');
+    this.confirmTitleEl = this.q<HTMLHeadingElement>('#rh-confirm-title');
     this.confirmMessageEl = this.q<HTMLParagraphElement>('#rh-confirm-message');
     this.confirmDeleteBtn = this.q<HTMLButtonElement>('#rh-confirm-delete');
 
@@ -156,6 +174,9 @@ export class RecordHuntView {
             <span id="rh-track-meta" class="badge">-- m · 1:43</span>
             <button id="rh-btn-edit-track" type="button" class="btn btn-ghost btn-compact">Editar Pista</button>
             <button id="rh-btn-add-track" type="button" class="btn btn-primary btn-compact">+ Nueva Pista</button>
+            <button id="rh-btn-export-csv" type="button" class="btn btn-secondary btn-compact">Exportar CSV</button>
+            <button id="rh-btn-reset-track" type="button" class="btn btn-ghost btn-compact btn-danger-text">Resetear pista</button>
+            <button id="rh-btn-reset-all" type="button" class="btn btn-ghost btn-compact btn-danger-text">Resetear todos los récords</button>
           </div>
         </div>
 
@@ -296,6 +317,26 @@ export class RecordHuntView {
       }
     });
 
+    this.exportCsvBtn.addEventListener('click', () => {
+      this.handleExportCsv();
+    });
+
+    this.resetTrackBtn.addEventListener('click', () => {
+      const active = this.getActiveTrack();
+      if (!active) {
+        return;
+      }
+      this.openResetConfirm({
+        kind: 'track',
+        trackId: active.id,
+        trackName: active.name,
+      });
+    });
+
+    this.resetAllBtn.addEventListener('click', () => {
+      this.openResetConfirm({ kind: 'all' });
+    });
+
     this.selectCategory.addEventListener('change', () => {
       this.filterCategory = this.selectCategory.value;
       this.renderTable();
@@ -318,21 +359,26 @@ export class RecordHuntView {
     });
 
     this.tableContainerEl.addEventListener('click', (event) => {
-      const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>(
-        '[data-delete-record-id]'
-      );
-      if (!btn) {
+      const target = event.target as HTMLElement | null;
+      const singleBtn = target?.closest<HTMLButtonElement>('[data-delete-record-id]');
+      if (singleBtn) {
+        const id = singleBtn.dataset.deleteRecordId;
+        const carName = singleBtn.dataset.recordCar ?? 'este coche';
+        const lapLabel = singleBtn.dataset.recordLap ?? '';
+        if (id) {
+          this.openResetConfirm({ kind: 'single', id, carName, lapLabel });
+        }
         return;
       }
-      const id = btn.dataset.deleteRecordId;
-      const carName = btn.dataset.recordCar ?? 'este coche';
-      const lapLabel = btn.dataset.recordLap ?? '';
-      if (!id) {
-        return;
+
+      const carBtn = target?.closest<HTMLButtonElement>('[data-clear-car-records-id]');
+      if (carBtn) {
+        const carId = carBtn.dataset.clearCarRecordsId;
+        const carName = carBtn.dataset.clearCarName ?? 'este coche';
+        if (carId) {
+          this.openResetConfirm({ kind: 'car', carId, carName });
+        }
       }
-      this.pendingDeleteRecord = { id, carName, lapLabel };
-      this.confirmMessageEl.textContent = `¿Borrar el récord de ${lapLabel} de "${carName}" en esta pista? Esta acción es útil para limpiar tiempos falsos por accidente.`;
-      this.confirmDialog.showModal();
     });
 
     this.container
@@ -371,12 +417,12 @@ export class RecordHuntView {
     });
 
     this.confirmDeleteBtn.addEventListener('click', () => {
-      void this.executeDeleteRecord();
+      void this.executeResetAction();
     });
 
     this.confirmDialog.addEventListener('close', () => {
       this.confirmDialog.returnValue = '';
-      this.pendingDeleteRecord = null;
+      this.pendingReset = null;
     });
   }
 
@@ -468,6 +514,8 @@ export class RecordHuntView {
         maintenanceNeededOnly: this.filterMaintOnly,
       },
     });
+    this.currentRows = rows;
+    this.exportCsvBtn.disabled = rows.length === 0;
 
     if (rows.length === 0) {
       this.tableContainerEl.innerHTML = `
@@ -519,15 +567,28 @@ export class RecordHuntView {
             <td class="rh-col-speed">${speedStr} <span class="rh-scale-tag">(1:${track.scaleFactor})</span></td>
             <td class="rh-col-date">${escapeHtml(formatShortDate(row.record.achievedAt))}</td>
             <td class="rh-col-actions">
-              <button
-                type="button"
-                class="btn btn-ghost btn-compact btn-danger-text"
-                data-delete-record-id="${escapeHtml(row.record.id)}"
-                data-record-car="${escapeHtml(row.car.name)}"
-                data-record-lap="${escapeHtml(lapStr)}"
-              >
-                Borrar
-              </button>
+              <div class="rh-row-action-group">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-compact btn-danger-text"
+                  data-delete-record-id="${escapeHtml(row.record.id)}"
+                  data-record-car="${escapeHtml(row.car.name)}"
+                  data-record-lap="${escapeHtml(lapStr)}"
+                  title="Borrar este récord individual"
+                  aria-label="Borrar récord de ${escapeHtml(row.car.name)}"
+                >
+                  🗑️
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-compact btn-danger-text"
+                  data-clear-car-records-id="${escapeHtml(row.car.id)}"
+                  data-clear-car-name="${escapeHtml(row.car.name)}"
+                  title="Borrar todos los récords de este coche en todas las pistas"
+                >
+                  Todos coche
+                </button>
+              </div>
             </td>
           </tr>
         `;
@@ -636,20 +697,77 @@ export class RecordHuntView {
     }
   }
 
-  private async executeDeleteRecord(): Promise<void> {
-    const target = this.pendingDeleteRecord;
+  private handleExportCsv(): void {
+    const track = this.getActiveTrack();
+    if (!track || this.currentRows.length === 0) {
+      this.showFeedback('No hay récords en la vista actual para exportar.', 'error');
+      return;
+    }
+    const csv = exportRecordHuntToCsv(track, this.currentRows);
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`caza-records-${track.name}-${stamp}.csv`, csv);
+    this.showFeedback(`CSV de Caza Récords para "${track.name}" descargado.`, 'success');
+  }
+
+  private openResetConfirm(action: PendingResetAction): void {
+    this.pendingReset = action;
+    switch (action.kind) {
+      case 'single':
+        this.confirmTitleEl.textContent = 'Borrar récord individual';
+        this.confirmMessageEl.textContent = `¿Borrar el récord de ${action.lapLabel} de "${action.carName}" en esta pista? Esta acción es útil para limpiar tiempos falsos por accidente.`;
+        this.confirmDeleteBtn.textContent = 'Borrar récord';
+        break;
+      case 'car':
+        this.confirmTitleEl.textContent = 'Borrar récords del coche';
+        this.confirmMessageEl.textContent = `¿Borrar todos los récords de "${action.carName}" en todas las pistas? El coche, sus fotos y su contador de vueltas permanecerán intactos.`;
+        this.confirmDeleteBtn.textContent = 'Borrar récords del coche';
+        break;
+      case 'track':
+        this.confirmTitleEl.textContent = 'Resetear pista actual';
+        this.confirmMessageEl.textContent = `¿Vaciar todos los récords registrados en la pista "${action.trackName}"? La pista, los coches, los pilotos y los campeonatos se conservarán intactos.`;
+        this.confirmDeleteBtn.textContent = 'Resetear pista';
+        break;
+      case 'all':
+        this.confirmTitleEl.textContent = 'Resetear todos los récords';
+        this.confirmMessageEl.textContent =
+          '¿Vaciar la tabla histórica de récords de TODAS las pistas? Todos los coches, fotos, pilotos, pistas y campeonatos permanecerán intactos.';
+        this.confirmDeleteBtn.textContent = 'Resetear todos los récords';
+        break;
+    }
+    this.confirmDialog.showModal();
+  }
+
+  private async executeResetAction(): Promise<void> {
+    const target = this.pendingReset;
     if (!target) {
       return;
     }
     try {
-      await this.service.deleteRecord(target.id);
+      if (target.kind === 'single') {
+        await this.service.deleteRecord(target.id);
+        this.showFeedback(`Récord de "${target.carName}" borrado.`, 'success');
+      } else if (target.kind === 'car') {
+        await this.service.clearCarRecords(target.carId);
+        this.showFeedback(
+          `Todos los récords de "${target.carName}" han sido borrados.`,
+          'success'
+        );
+      } else if (target.kind === 'track') {
+        await this.service.clearTrackRecords(target.trackId);
+        this.showFeedback(`Récords de la pista "${target.trackName}" reseteados.`, 'success');
+      } else {
+        await this.service.clearAllRecords();
+        this.showFeedback(
+          'Todos los récords históricos han sido reseteados (garaje y torneos intactos).',
+          'success'
+        );
+      }
       this.confirmDialog.close();
-      this.showFeedback(`Récord de "${target.carName}" borrado.`, 'success');
       await this.onStateChanged();
     } catch (err) {
       this.confirmDialog.close();
       this.showFeedback(
-        err instanceof Error ? err.message : 'No se pudo borrar el récord.',
+        err instanceof Error ? err.message : 'No se pudieron borrar los récords.',
         'error'
       );
     }

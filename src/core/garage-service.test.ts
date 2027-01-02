@@ -337,14 +337,16 @@ describe('GarageService & RecordHunt', () => {
     expect(afterDelete[0].car.id).toBe(seeded.cars[1].id);
     expect(afterDelete[0].bestLapMs).toBe(3400);
 
-    // Exportamos snapshot completo
+    // Exportamos snapshot completo v2
     const snapshot = await service1.exportSnapshot();
-    expect(snapshot.version).toBe(1);
+    expect(snapshot.version).toBe(2);
     expect(snapshot.exportedAt).toBe(99999);
     expect(snapshot.drivers).toHaveLength(2);
     expect(snapshot.cars).toHaveLength(2);
     expect(snapshot.tracks).toHaveLength(1);
     expect(snapshot.records).toHaveLength(1);
+    expect(snapshot.championships).toEqual([]);
+    expect(snapshot.raceHistory).toEqual([]);
 
     // Importamos en una instancia limpia de almacenamiento
     const storage2 = new InMemoryGarageStorage();
@@ -358,9 +360,142 @@ describe('GarageService & RecordHunt', () => {
     expect(restored.records).toEqual(snapshot.records);
     expect(restored.assignments).toEqual(snapshot.assignments);
 
-    // Un JSON corrupto es rechazado sin sobrescribir los datos restaurados
-    await expect(service2.importSnapshot({ version: 2, drivers: [] })).rejects.toThrow();
+    // Un JSON con versión no soportada es rechazado sin sobrescribir los datos restaurados
+    await expect(service2.importSnapshot({ version: 99, drivers: [] })).rejects.toThrow();
     const stillIntact = await service2.getState();
     expect(stillIntact.records).toHaveLength(1);
+  });
+
+  it('soporta los 4 niveles de reseteo de récords manteniendo intactos coches, fotos, pilotos, pistas y campeonatos', async () => {
+    let clock = 50000;
+    const storage = new InMemoryGarageStorage();
+    const service = new GarageService(storage, () => {
+      clock += 100;
+      return clock;
+    });
+
+    const seeded = await service.ensureInitialSeed();
+    const track1 = seeded.tracks[0];
+    const track2 = await service.createTrack({
+      name: 'Circuito Secundario',
+      lengthMeters: 6.2,
+      scaleFactor: 43,
+    });
+    const car1 = seeded.cars[0];
+    const car2 = seeded.cars[1];
+    await service.updateCar(car1.id, { photoDataUrl: 'data:image/jpeg;base64,KEEPME' });
+
+    const champ = await service.createChampionship({
+      name: 'Torneo Intacto',
+      participantDriverIds: [seeded.drivers[0].id, seeded.drivers[1].id],
+      pointsTable: [10, 6],
+      targetRounds: 3,
+      fastestLapBonus: 1,
+    });
+
+    // 4 récords: car1 y car2 en track1 y track2
+    const rec1T1 = await service.recordValidLap({
+      lane: 1,
+      lapTimeMs: 3200,
+      trackId: track1.id,
+      carId: car1.id,
+      driverId: seeded.drivers[0].id,
+    });
+    await service.recordValidLap({
+      lane: 2,
+      lapTimeMs: 3400,
+      trackId: track1.id,
+      carId: car2.id,
+      driverId: seeded.drivers[1].id,
+    });
+    await service.recordValidLap({
+      lane: 1,
+      lapTimeMs: 4100,
+      trackId: track2.id,
+      carId: car1.id,
+      driverId: seeded.drivers[0].id,
+    });
+    await service.recordValidLap({
+      lane: 2,
+      lapTimeMs: 4300,
+      trackId: track2.id,
+      carId: car2.id,
+      driverId: seeded.drivers[1].id,
+    });
+
+    expect(await service.listRecords()).toHaveLength(4);
+
+    // Nivel 1: borrar 1 récord individual
+    await service.deleteRecord(rec1T1!.record!.id);
+    expect(await service.listRecords(track1.id)).toHaveLength(1);
+    expect(await service.listRecords()).toHaveLength(3);
+
+    // Nivel 2: borrar todos los récords de un coche en todas las pistas
+    await service.clearCarRecords(car2.id);
+    const afterCarClear = await service.listRecords();
+    expect(afterCarClear).toHaveLength(1);
+    expect(afterCarClear[0].carId).toBe(car1.id);
+    expect(afterCarClear[0].trackId).toBe(track2.id);
+
+    // Restauramos un récord en track1 para probar nivel 3
+    await service.recordValidLap({
+      lane: 1,
+      lapTimeMs: 3300,
+      trackId: track1.id,
+      carId: car1.id,
+      driverId: seeded.drivers[0].id,
+    });
+    expect(await service.listRecords()).toHaveLength(2);
+
+    // Nivel 3: resetear pista actual (track1) sin tocar track2
+    await service.clearTrackRecords(track1.id);
+    expect(await service.listRecords(track1.id)).toHaveLength(0);
+    expect(await service.listRecords(track2.id)).toHaveLength(1);
+
+    // Nivel 4: resetear todos los récords globalmente
+    await service.clearAllRecords();
+    expect(await service.listRecords()).toHaveLength(0);
+
+    // Coches, fotos, pilotos, pistas y campeonatos permanecen 100 % intactos
+    const finalState = await service.getState();
+    expect(finalState.cars).toHaveLength(2);
+    expect(finalState.cars.find((c) => c.id === car1.id)?.photoDataUrl).toBe(
+      'data:image/jpeg;base64,KEEPME'
+    );
+    expect(finalState.drivers).toHaveLength(2);
+    expect(finalState.tracks).toHaveLength(2);
+    expect(finalState.championships.map((c) => c.id)).toEqual([champ.id]);
+  });
+
+  it('importa retrocompatiblemente backups version: 1 inicializando championships y raceHistory vacíos', async () => {
+    const storageSource = new InMemoryGarageStorage();
+    const serviceSource = new GarageService(storageSource, () => 77777);
+    const seeded = await serviceSource.ensureInitialSeed();
+
+    // Simulamos un archivo de copia de seguridad antiguo en formato v1 (sin championships ni raceHistory)
+    const legacyV1Backup = {
+      version: 1,
+      exportedAt: 70000,
+      drivers: seeded.drivers,
+      cars: seeded.cars,
+      tracks: seeded.tracks,
+      records: [],
+      assignments: seeded.assignments,
+    };
+
+    const targetStorage = new InMemoryGarageStorage();
+    const targetService = new GarageService(targetStorage);
+    const imported = await targetService.importSnapshot(legacyV1Backup);
+
+    expect(imported.version).toBe(2);
+    expect(imported.championships).toEqual([]);
+    expect(imported.raceHistory).toEqual([]);
+
+    const state = await targetService.getState();
+    expect(state.drivers).toHaveLength(2);
+    expect(state.cars).toHaveLength(2);
+    expect(state.tracks).toHaveLength(1);
+    expect(state.championships).toEqual([]);
+    expect(state.raceHistory).toEqual([]);
   });
 });

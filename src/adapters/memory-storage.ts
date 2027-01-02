@@ -1,3 +1,4 @@
+import type { Championship, SavedRaceRecord } from '../core/championship-types';
 import type { GarageStoragePort } from '../core/garage-storage-port';
 import type {
   Car,
@@ -21,6 +22,8 @@ export class InMemoryGarageStorage implements GarageStoragePort {
   private readonly cars = new Map<string, Car>();
   private readonly tracks = new Map<string, Track>();
   private readonly records = new Map<string, TrackRecord>();
+  private readonly championships = new Map<string, Championship>();
+  private readonly raceHistory = new Map<string, SavedRaceRecord>();
   private assignments: LaneAssignments | null = null;
 
   public async init(): Promise<void> {
@@ -122,6 +125,48 @@ export class InMemoryGarageStorage implements GarageStoragePort {
     }
   }
 
+  public async clearAllRecords(): Promise<void> {
+    this.records.clear();
+  }
+
+  public async listRaceHistory(): Promise<SavedRaceRecord[]> {
+    return Array.from(this.raceHistory.values())
+      .map(clone)
+      .sort((a, b) => b.finishedAt - a.finishedAt);
+  }
+
+  public async getRaceRecord(id: string): Promise<SavedRaceRecord | null> {
+    const found = this.raceHistory.get(id);
+    return found ? clone(found) : null;
+  }
+
+  public async saveRaceRecord(race: SavedRaceRecord): Promise<void> {
+    this.raceHistory.set(race.id, clone(race));
+  }
+
+  public async deleteRaceRecord(id: string): Promise<void> {
+    this.raceHistory.delete(id);
+  }
+
+  public async listChampionships(): Promise<Championship[]> {
+    return Array.from(this.championships.values())
+      .map(clone)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public async getChampionship(id: string): Promise<Championship | null> {
+    const found = this.championships.get(id);
+    return found ? clone(found) : null;
+  }
+
+  public async saveChampionship(championship: Championship): Promise<void> {
+    this.championships.set(championship.id, clone(championship));
+  }
+
+  public async deleteChampionship(id: string): Promise<void> {
+    this.championships.delete(id);
+  }
+
   public async getAssignments(): Promise<LaneAssignments | null> {
     return this.assignments ? clone(this.assignments) : null;
   }
@@ -135,6 +180,8 @@ export class InMemoryGarageStorage implements GarageStoragePort {
     const cars = await this.listCars();
     const tracks = await this.listTracks();
     const records = await this.listRecords();
+    const championships = await this.listChampionships();
+    const raceHistory = await this.listRaceHistory();
 
     const assignments: LaneAssignments = this.assignments
       ? clone(this.assignments)
@@ -148,13 +195,15 @@ export class InMemoryGarageStorage implements GarageStoragePort {
         };
 
     return {
-      version: 1,
+      version: 2,
       exportedAt: Date.now(),
       drivers,
       cars,
       tracks,
       records,
       assignments,
+      championships,
+      raceHistory,
     };
   }
 
@@ -163,6 +212,8 @@ export class InMemoryGarageStorage implements GarageStoragePort {
     this.cars.clear();
     this.tracks.clear();
     this.records.clear();
+    this.championships.clear();
+    this.raceHistory.clear();
 
     for (const d of snapshot.drivers) {
       this.drivers.set(d.id, clone(d));
@@ -175,6 +226,12 @@ export class InMemoryGarageStorage implements GarageStoragePort {
     }
     for (const r of snapshot.records) {
       this.records.set(r.id, clone(r));
+    }
+    for (const ch of snapshot.championships) {
+      this.championships.set(ch.id, clone(ch));
+    }
+    for (const race of snapshot.raceHistory) {
+      this.raceHistory.set(race.id, clone(race));
     }
     this.assignments = clone(snapshot.assignments);
   }

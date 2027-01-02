@@ -21,6 +21,7 @@ export interface GarageViewOptions {
 
 type ConfirmAction =
   | { kind: 'maintenance'; carId: string; carName: string }
+  | { kind: 'clear-records'; carId: string; carName: string }
   | { kind: 'delete'; carId: string; carName: string };
 
 /**
@@ -336,6 +337,8 @@ export class GarageView {
         this.openCarDialog(car);
       } else if (action === 'maintenance') {
         this.openConfirm({ kind: 'maintenance', carId: car.id, carName: car.name });
+      } else if (action === 'clear-records') {
+        this.openConfirm({ kind: 'clear-records', carId: car.id, carName: car.name });
       } else if (action === 'delete') {
         this.openConfirm({ kind: 'delete', carId: car.id, carName: car.name });
       }
@@ -526,6 +529,9 @@ export class GarageView {
                 <button type="button" class="btn btn-secondary btn-compact" data-car-action="maintenance" data-car-id="${escapeHtml(car.id)}">
                   Registrar mantenimiento
                 </button>
+                <button type="button" class="btn btn-ghost btn-compact btn-danger-text" data-car-action="clear-records" data-car-id="${escapeHtml(car.id)}">
+                  Borrar récords de este coche
+                </button>
                 <button type="button" class="btn btn-ghost btn-compact" data-car-action="edit" data-car-id="${escapeHtml(car.id)}">
                   Editar
                 </button>
@@ -622,6 +628,11 @@ export class GarageView {
       this.confirmMessageEl.textContent = `¿Poner a cero el contador de vueltas desde mantenimiento para "${action.carName}"? Las vueltas totales acumuladas se conservarán.`;
       this.confirmAcceptBtn.textContent = 'Registrar mantenimiento';
       this.confirmAcceptBtn.className = 'btn btn-primary btn-compact';
+    } else if (action.kind === 'clear-records') {
+      this.confirmTitleEl.textContent = 'Borrar récords de este coche';
+      this.confirmMessageEl.textContent = `¿Borrar todos los récords históricos de "${action.carName}" en todas las pistas? El coche, sus fotos y sus vueltas acumuladas se conservarán intactos.`;
+      this.confirmAcceptBtn.textContent = 'Borrar récords';
+      this.confirmAcceptBtn.className = 'btn btn-danger-solid btn-compact';
     } else {
       this.confirmTitleEl.textContent = 'Eliminar coche';
       this.confirmMessageEl.textContent = `¿Eliminar "${action.carName}" del garaje? También se eliminarán sus récords asociados.`;
@@ -640,6 +651,9 @@ export class GarageView {
       if (action.kind === 'maintenance') {
         await this.service.markMaintenanceDone(action.carId);
         this.showFeedback(`Mantenimiento registrado para "${action.carName}".`, 'success');
+      } else if (action.kind === 'clear-records') {
+        await this.service.clearCarRecords(action.carId);
+        this.showFeedback(`Récords de "${action.carName}" borrados en todas las pistas.`, 'success');
       } else {
         await this.service.deleteCar(action.carId);
         this.showFeedback(`Coche "${action.carName}" eliminado.`, 'success');
